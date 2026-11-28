@@ -154,10 +154,13 @@ func (s *FileSessionService) PathFor(id string) (string, error) {
 		return "", err
 	}
 	if len(matches) == 0 {
-		return "", fmt.Errorf("session %s not found", id)
+		return "", fmt.Errorf("session %s %w", id, ErrSessionNotFound)
 	}
 	return matches[0], nil
 }
+
+// ErrSessionNotFound is returned for a session id with no file on disk.
+var ErrSessionNotFound = errors.New("not found")
 
 // Create initializes a new session and persists it atomically to disk.
 func (s *FileSessionService) Create(ctx context.Context, req *session.CreateRequest) (*session.CreateResponse, error) {

@@ -401,6 +401,9 @@ type closeTabMsg struct {
 	tabID int
 }
 
+// quitAppMsg is /quit: the app closes every tab and quits.
+type quitAppMsg struct{}
+
 // focusTabMsg asks the app layer to switch the active tab to the
 // one with the matching id. Used by the workflow `f` dispatch when a
 // live workflow tab already exists for the issue: rather than spawn
@@ -504,12 +507,12 @@ type model struct {
 	sessionID string
 	resumeCwd string
 
-	// sessionMinted is set when ask just pre-minted m.sessionID via
-	// Provider.PreMintSessionID and the next session start must
-	// announce it as a new session instead of resuming. Cleared once
-	// the dispatch closure has captured args, so subsequent starts
-	// (after a kill, a retry) take the resume branch since the session
-	// file now exists on disk.
+	// sessionMinted is set when ask pre-minted m.sessionID via
+	// Provider.PreMintSessionID on the first message. Every start of that
+	// session — the first, and any after a kill or a failed start — passes
+	// it as NewSessionID, which the runner gets or creates: whether the
+	// session file exists yet depends on how far the first start got.
+	// Cleared when the tab moves to another session.
 	sessionMinted bool
 
 	// virtualSessionID pins the tab to a VirtualSession in
@@ -1075,7 +1078,6 @@ func (m *model) killProc() {
 	m.proc = nil
 	m.streamCh = nil
 	m.testBusy = false
-	m.sessionMinted = false
 }
 
 func (m *model) preMintNativeSessionIfNeeded() {

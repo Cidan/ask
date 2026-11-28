@@ -227,9 +227,35 @@ lockstep (`.claude/rules/issues.md`).
   unqueues its prompt, and `mcpAuthDismissMsg` drops queued MCP prompts.
 - `openTab` reloads config from disk (a `/config` change applies to the
   next Ctrl+T). `focusTab`/`closeTab` chdir to the tab's cwd and clear
-  its frame cache. Closing the last tab prints `last session: <vsID>`
-  (`resumableSessionID`) inline (`quitting`); Ctrl+Z suspends the same
-  way (`suspending`).
+  its frame cache. Closing the last tab and `/quit` (`quitAppMsg` →
+  `quitApp`) both run `teardown` on the tabs, leave them in `a.tabs`, and
+  quit; the last frame prints `last session: <vsID>`
+  (`resumableSessionID`) and the saved-tab count inline (`quitting`,
+  `armQuitBanner`); Ctrl+Z suspends the same way (`suspending`).
+- **Saved tabs** (tab_state.go): `~/.config/ask/tabs.json` is the open
+  tabs (cwd, provider, model, effort, `resumableSessionID`; a supplanted
+  tab saves its snapshot's chat) plus the active index. A bare `ask`
+  claims it with a non-blocking flock on `tabs.json.lock` held for the
+  process's life (`startSavedTabs` → `tabStore`); a second live ask, and
+  every `ask resume`, has `tabStore == nil` and neither restores nor
+  saves. A deferred step in `app.Update` saves `snapshotTabs()` after
+  every message, writing only when it changed — continuous because
+  SIGHUP kills ask without cleanup. A state that is not `restorable` (one
+  tab, no session) removes the file, so the next ask starts in its launch
+  directory. `restoreSavedTabs` builds each tab with `newTab` in its own
+  directory (dropped when gone), applies the saved model/effort when the
+  provider is still registered (`resolveStartupProvider` otherwise),
+  drops session ids missing from sessions.json, and seeds
+  `virtualSessionID` so `Init` resumes through `startupResumeMsg` like
+  `ask resume`; the process ends in the active tab's directory. The
+  first send pre-mints the session (`preMintNativeSessionIfNeeded`
+  records the VS before the turn runs, so a quit mid-first-turn saves
+  it); `sessionMinted` survives `killProc` because the runner gets or
+  creates a `NewSessionID`, and `providerCwdMsg` re-records a minted
+  session at its new worktree. A history load that fails with
+  `engine.ErrSessionNotFound` (recorded, but its first start never ran)
+  marks the tab's session minted instead of reporting an error, so the
+  next start creates it under the recorded id.
 - herdr (herdr.go, `pkg/herdr`): inside a herdr pane `main` sets
   `herdrPane` from the pane's env and releases it after the program
   exits. A deferred step in `app.Update` reports `app.herdrStatus()`
@@ -545,7 +571,7 @@ lockstep (`.claude/rules/issues.md`).
 
 ## File map
 
-- App, tabs, layout: main.go, tabs.go, types.go, update.go, view.go,
+- App, tabs, layout: main.go, tabs.go, tab_state.go, types.go, update.go, view.go,
   transcript.go, chatview.go, screens.go, sidebar.go, keymap.go,
   themes.go, toast.go, selection.go, chat_textmap.go, list_nav.go,
   util.go, debug.go, aliases.go, herdr.go.

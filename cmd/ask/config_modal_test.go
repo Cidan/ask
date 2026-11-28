@@ -672,7 +672,7 @@ func TestOpenTab_LoadsCfgFromDisk(t *testing.T) {
 	if first.provider == nil || first.provider.ID() != "claude" {
 		t.Fatalf("first tab provider did not default to claude: %+v", first.provider)
 	}
-	a := newApp(first)
+	a := newApp([]*model{first}, 0)
 	if err := saveConfig(askConfig{Provider: "codex"}); err != nil {
 		t.Fatalf("saveConfig: %v", err)
 	}

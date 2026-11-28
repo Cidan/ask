@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,6 +25,21 @@ func TestFileSessionService_ADKTestSuite(t *testing.T) {
 		tmpDir := t.TempDir()
 		return NewFileSessionServiceWithBaseDir("vertex", tmpDir, tmpDir)
 	})
+}
+
+// A session id with no file on disk reports ErrSessionNotFound from both
+// the store's Load and the service's Get, so callers can tell a session
+// that was never written from one that failed to read.
+func TestSessionLookup_MissingFileIsErrSessionNotFound(t *testing.T) {
+	isolateTestHome(t)
+	if _, err := NewSessionStore("vertex").Load("never-written"); !errors.Is(err, ErrSessionNotFound) {
+		t.Errorf("Load err=%v, want ErrSessionNotFound", err)
+	}
+	svc := NewFileSessionService("vertex", t.TempDir())
+	_, err := svc.Get(context.Background(), &session.GetRequest{AppName: "ask", UserID: "user", SessionID: "never-written"})
+	if !errors.Is(err, ErrSessionNotFound) {
+		t.Errorf("Get err=%v, want ErrSessionNotFound", err)
+	}
 }
 
 func TestFileSessionService_CreateGetDelete(t *testing.T) {
