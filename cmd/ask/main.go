@@ -123,7 +123,8 @@ func newTab(id int, cfg askConfig) (*model, error) {
 // error path (stderr, exit 2) print the exact same text.
 func printHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  ask                start a new ask TUI session in the current directory
+  ask                reopen saved tabs, or start a new TUI session in
+                     the current directory when no tabs are saved
   ask resume <vid>   resume the virtual session with id <vid> — chdirs to
                      the workspace recorded for that session, then opens
                      the TUI already attached to it
@@ -132,6 +133,15 @@ func printHelp(w io.Writer) {
 Virtual session ids look like vs-<hex> and are listed by /resume inside
 the TUI. Quitting ask prints the active tab's id so it can be passed to
 `+"`"+`ask resume`+"`"+` later.
+
+ask writes open tabs to ~/.config/ask/tabs.json whenever the set of tabs
+changes; /quit saves open tabs, closes every tab, and exits. Running ask
+with no arguments reopens saved tabs from any directory, opening each
+tab in its own directory with its own session. Quitting when only one
+tab is open and that tab has no session saves nothing. Only one ask
+process at a time saves and reopens tabs. An ask process started while
+another is running neither reopens nor saves tabs, and ask resume never
+reopens or saves tabs.
 `)
 }
 
@@ -293,19 +303,27 @@ func main() {
 	// every other production write site, even though main runs
 	// before any goroutine fires.
 	_ = withConfigLock(func() error { return saveConfig(cfg) })
+	var tabs []*model
+	active := 0
+	if cmd.Kind == cliRun {
+		tabs, active = startSavedTabs(cfg, os.Stderr)
+	}
 	if startCwd, err := os.Getwd(); err == nil && worktreeEnabled(cfg, startCwd) {
 		ensureWorktreeGitignore()
 	}
 	pruneWorktrees()
-	first, err := newTab(1, cfg)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "ask: mcp:", err)
-		os.Exit(1)
+	if len(tabs) == 0 {
+		first, err := newTab(1, cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ask: mcp:", err)
+			os.Exit(1)
+		}
+		if startupResumeVID != "" {
+			first.virtualSessionID = startupResumeVID
+		}
+		tabs = []*model{first}
 	}
-	if startupResumeVID != "" {
-		first.virtualSessionID = startupResumeVID
-	}
-	a := newApp(first)
+	a := newApp(tabs, active)
 	herdr.DebugLog = debugLog
 	herdrPane = herdr.FromEnv(os.Getenv)
 	p := tea.NewProgram(a, tea.WithFPS(120))

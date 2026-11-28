@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"charm.land/bubbles/v2/cursor"
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
+	"github.com/Cidan/ask/pkg/engine"
 )
 
 func (m model) Init() tea.Cmd {
@@ -365,6 +367,12 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		// restore, or the resumed chat would abandon the run's changes.
 		if name != "" && m.workflowRun != nil && m.workflowRun.supplanted != nil {
 			m.workflowRun.supplanted.worktreeName = name
+		}
+		// A pre-minted session was recorded at the project root before its
+		// worktree existed; the session file lives under the worktree, so
+		// the virtual session must point there before the first turn ends.
+		if name != "" && m.sessionMinted && m.workflowRun == nil {
+			m.recordVirtualSession(m.sessionID)
 		}
 		m.refreshLinked()
 		m.refreshPrompt()
@@ -860,6 +868,17 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 				return m, nil
 			}
 		} else if msg.sessionID != m.sessionID {
+			return m, nil
+		}
+		// A session recorded at its first message whose first start never
+		// ran has no file yet; resuming it by id would fail, so the next
+		// start creates it under the recorded id instead.
+		if errors.Is(msg.err, engine.ErrSessionNotFound) && msg.sessionID == m.sessionID {
+			m.sessionMinted = true
+			if !msg.silent {
+				m.appendHistory(outputStyle.Render(dimStyle.Render(
+					fmt.Sprintf("resumed %s — no prior provider history to replay", short(nonEmpty(m.virtualSessionID, m.sessionID))))))
+			}
 			return m, nil
 		}
 		if msg.err != nil {
@@ -2328,7 +2347,7 @@ func (m model) handleCommand(line string) (tea.Model, tea.Cmd) {
 	cmd, _, _ := strings.Cut(line, " ")
 	if invalid := validateAskCwd(m.cwd); invalid.Msg != "" {
 		switch cmd {
-		case "/resume", "/new", "/clear", "/effort", "/config", "/workflows", "/watchers", "/skills", "/savings", "/memory":
+		case "/resume", "/new", "/clear", "/effort", "/config", "/workflows", "/watchers", "/skills", "/savings", "/memory", "/quit":
 			// Pure UI commands are still safe to run when ask's cwd
 			// is invalid — they don't start a session. Blocking them
 			// would also strand the user without a way to fix things
@@ -2410,6 +2429,8 @@ func (m model) handleCommand(line string) (tea.Model, tea.Cmd) {
 		return m, modelCatalogRefreshCmd(false)
 	case "/watchers":
 		return m.enterWatchersScreen()
+	case "/quit":
+		return m, func() tea.Msg { return quitAppMsg{} }
 	}
 	bare := strings.TrimPrefix(cmd, "/")
 	for _, e := range m.providerSlashCmds {
@@ -2597,6 +2618,12 @@ func (m model) dispatchProviderTurn(line string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// The session id and its virtual session exist from the first message,
+	// so a quit before the first turn finishes still saves the tab's
+	// conversation.
+	if m.workflowRun == nil {
+		(&m).preMintNativeSessionIfNeeded()
+	}
 	// Production: Coordinator background Dispatch!
 	args := m.sessionArgs()
 	p := m.provider

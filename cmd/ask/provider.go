@@ -378,4 +378,5 @@ var appBuiltinSlashCmds = []slashCmd{
 	{"/skills", "browse skills, agents, and marketplaces"},
 	{"/savings", "show bash output token savings"},
 	{"/memory", "browse and tune long-term memory"},
+	{"/quit", "save open tabs and exit ask"},
 }

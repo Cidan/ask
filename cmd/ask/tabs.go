@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -24,17 +25,19 @@ type app struct {
 	// tea.ResumeMsg clears it; the next render re-enters altscreen.
 	suspending bool
 
-	// quitting flips on for the single render between the last tab
-	// closing and the QuitMsg that tea.Quit produces. While true, View
-	// renders an inline (non-altscreen) "last session: <vsID>" line so
-	// the id ends up in the host shell's scrollback after altscreen is
-	// torn down — printing from main after p.Run() returns is too late
-	// because the shell prompt redraws over wherever altscreen left the
-	// cursor. quittingVID is captured at close time from the last tab's
-	// virtualSessionID; an empty VID skips the quitting flag entirely so
-	// users who never started a session don't see a stray banner.
-	quitting    bool
-	quittingVID string
+	// quitting flips on for the single render between the quit (the last
+	// tab closing, or /quit) and the QuitMsg that tea.Quit produces. While
+	// true, View renders inline (non-altscreen) lines — "last session:
+	// <vsID>", and how many saved tabs the next ask reopens — so they end
+	// up in the host shell's scrollback after altscreen is torn down;
+	// printing from main after p.Run() returns is too late because the
+	// shell prompt redraws over wherever altscreen left the cursor.
+	// quittingVID is the active tab's resumable session and quittingTabs
+	// the number of tabs saved; with neither, quitting stays off so users
+	// who never started a session don't see a stray banner.
+	quitting     bool
+	quittingVID  string
+	quittingTabs int
 
 	// sidebarFocus is true while the sidebar tab list owns the
 	// keyboard. The list cursor is a.active — there is deliberately
@@ -42,17 +45,22 @@ type app struct {
 	sidebarFocus bool
 }
 
-// newApp wraps the first tab in the app struct. Config is deliberately
+// newApp wraps the startup tabs — the first tab, or the saved tabs
+// restoreSavedTabs reopened — in the app struct. Config is deliberately
 // not cached here — openTab reloads from disk so /config toggles made
 // between tabs (including the default provider) take effect on the
 // very next Ctrl+T.
-func newApp(first *model) app {
+func newApp(tabs []*model, active int) app {
+	nextID := 1
+	for _, t := range tabs {
+		nextID = max(nextID, t.id+1)
+	}
 	return app{
-		tabs:   []*model{first},
-		active: 0,
-		nextID: first.id + 1,
-		width:  first.width,
-		height: first.height,
+		tabs:   tabs,
+		active: active,
+		nextID: nextID,
+		width:  tabs[0].width,
+		height: tabs[0].height,
 	}
 }
 
@@ -111,9 +119,18 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 			}
 		}()
 	}
+	if tabStore != nil {
+		defer func() {
+			if na, ok := next.(app); ok {
+				tabStore.save(na.snapshotTabs())
+			}
+		}()
+	}
 	switch m := msg.(type) {
 	case closeTabMsg:
 		return a.closeTab(m.tabID)
+	case quitAppMsg:
+		return a.quitApp()
 
 	case tea.ResumeMsg:
 		a.suspending = false
@@ -296,7 +313,7 @@ func (a app) View() tea.View {
 		// Same trick as suspending: AltScreen=false on the last frame
 		// before QuitMsg fires, so cursed_renderer.close exits altscreen
 		// and the inline content lands in the host terminal scrollback.
-		return tea.View{Content: "last session: " + a.quittingVID + "\n"}
+		return tea.View{Content: a.quitBanner()}
 	}
 	v := a.activeTab().View()
 	body := bodyContentAtHeight(v.Content, a.height)
@@ -622,34 +639,11 @@ func (a app) closeTab(tabID int) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	t := a.tabs[idx]
-	// A workflow tab that's still working when the user closes it
-	// counts as failed — the chain didn't reach a terminal state on
-	// its own. Persist the verdict so the kanban shows the failed
-	// icon next time the user looks. A tab that already finalised
-	// (workflowRun.done / .failed flipped) leaves the disk record
-	// alone.
-	if t.workflowRun != nil && !t.workflowRun.done && !t.workflowRun.failed {
-		workflowTracker().MarkFinal(
-			t.cwd,
-			t.workflowRun.Source.Key(),
-			t.workflowRun.Workflow.Name,
-			workflowStatusFailed,
-			t.workflowRun.StepIdx,
-		)
-	}
-	t.drainPendingReplies()
-	t.killProc()
-	t.killShellProc()
+	t.teardown()
 	if len(a.tabs) == 1 {
-		// Capture the active tab's vsID so the next View can print
-		// "last session: …" inline before tea.Quit tears the altscreen
-		// down. Empty vsID = nothing to print, so don't even arm the
-		// flag — saves a redundant render flicker.
-		quittingVID := t.resumableSessionID()
-		if quittingVID != "" {
-			a.quitting = true
-			a.quittingVID = quittingVID
-		}
+		// The tab stays in a.tabs: closing the last tab is a quit, and
+		// the saved tabs include it.
+		a.armQuitBanner()
 		return a, tea.Quit
 	}
 	a.tabs = append(a.tabs[:idx], a.tabs[idx+1:]...)
@@ -673,6 +667,63 @@ func (a app) closeTab(tabID int) (tea.Model, tea.Cmd) {
 	}
 	newT.lastContentFP = ""
 	return a.broadcastResize()
+}
+
+// quitApp is /quit: every tab is torn down and the program quits with all
+// of them still in a.tabs, so the saved tabs are the ones that were open.
+func (a app) quitApp() (tea.Model, tea.Cmd) {
+	for _, t := range a.tabs {
+		t.teardown()
+	}
+	a.sidebarFocus = false
+	a.armQuitBanner()
+	return a, tea.Quit
+}
+
+// armQuitBanner captures what the final inline frame prints: the active
+// tab's resumable session, and how many tabs the next ask reopens when
+// this process saves them. With neither, quitting stays off.
+func (a *app) armQuitBanner() {
+	a.quittingVID = a.activeTab().resumableSessionID()
+	a.quittingTabs = 0
+	if st := a.snapshotTabs(); tabStore != nil && st.restorable() {
+		a.quittingTabs = len(st.Tabs)
+	}
+	a.quitting = a.quittingVID != "" || a.quittingTabs > 0
+}
+
+func (a app) quitBanner() string {
+	var b strings.Builder
+	if a.quittingVID != "" {
+		b.WriteString("last session: " + a.quittingVID + "\n")
+	}
+	switch {
+	case a.quittingTabs == 1:
+		b.WriteString("saved tabs: 1; run ask to reopen the tab\n")
+	case a.quittingTabs > 1:
+		fmt.Fprintf(&b, "saved tabs: %d; run ask to reopen the tabs\n", a.quittingTabs)
+	}
+	return b.String()
+}
+
+// teardown stops everything a closing tab runs. A workflow still working
+// counts as failed — the chain didn't reach a terminal state on its own —
+// and the verdict is persisted so the kanban shows the failed icon next
+// time the user looks; a run that already finalised (workflowRun.done /
+// .failed) leaves the disk record alone.
+func (m *model) teardown() {
+	if m.workflowRun != nil && !m.workflowRun.done && !m.workflowRun.failed {
+		workflowTracker().MarkFinal(
+			m.cwd,
+			m.workflowRun.Source.Key(),
+			m.workflowRun.Workflow.Name,
+			workflowStatusFailed,
+			m.workflowRun.StepIdx,
+		)
+	}
+	m.drainPendingReplies()
+	m.killProc()
+	m.killShellProc()
 }
 
 // shutdown is called from main() once the tea.Program has stopped

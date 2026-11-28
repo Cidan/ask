@@ -307,20 +307,22 @@ func TestSessionArgs_RoutesUnmintedToSessionID(t *testing.T) {
 	}
 }
 
-func TestKillProc_ClearsSessionMinted(t *testing.T) {
-	// killProc fires on ESC-confirm; after it, any later fork in the
-	// same conversation must take --resume because either claude wrote
-	// the jsonl already (the file exists) or didn't (in which case
-	// re-using --session-id with a stale ack would still misbehave).
+func TestKillProc_KeepsMintedSession(t *testing.T) {
+	// A kill before the first start wrote the session file must not turn
+	// the restart into a resume of a session that does not exist: the
+	// minted id stays a NewSessionID, which the runner gets or creates.
 	m := newTestModel(t, newFakeProvider())
 	m.sessionID = "uuid"
 	m.sessionMinted = true
 	(&m).killProc()
-	if m.sessionMinted {
-		t.Error("killProc must clear sessionMinted")
+	if !m.sessionMinted {
+		t.Error("killProc must keep sessionMinted")
 	}
 	if m.sessionID != "uuid" {
 		t.Errorf("killProc must NOT clear sessionID; got %q", m.sessionID)
+	}
+	if args := m.sessionArgs(); args.NewSessionID != "uuid" || args.SessionID != "" {
+		t.Errorf("restart args NewSessionID=%q SessionID=%q, want the minted id as NewSessionID", args.NewSessionID, args.SessionID)
 	}
 }
 
