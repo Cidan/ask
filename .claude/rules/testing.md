@@ -46,8 +46,8 @@ real-model memory test skips itself unless
   under `internal/testhome.Main` (a `TestMain` in `main_test.go` /
   `testmain_test.go`): `$HOME` and the XDG dirs point at a temp dir for
   the whole binary, and `cmd/ask` and `pkg/engine` also point
-  `ASK_CLAUDE_BIN` at nothing (`testhome.NoClaude`) so no test starts
-  the real CLI. `testhome.Main` also unsets every `HERDR_*` variable, so
+  `ASK_CLAUDE_BIN` and `ASK_AGY_BIN` at nothing (`testhome.NoClaude`) so
+  no test starts a real CLI. `testhome.Main` also unsets every `HERDR_*` variable, so
   a suite started inside a herdr pane never reports into it, and
   `GEMINI_API_KEY`, so the memory gate and recall filter every session
   test runs never reach the real Gemini API. A new such
@@ -96,6 +96,7 @@ Swap the package-level var in the test and restore it with `t.Cleanup`.
 | `providers.ListOpenRouterModels`, `OpenRouterModelBuilder` | `pkg/providers/openrouter.go` | OpenRouter listing, model |
 | `providers.ModelsDevURL`, `ModelsDevHTTPClient`, `ModelsDevCachePath` | `pkg/providers/modelsdev.go` | models.dev fetch + cache |
 | `providers.ClaudeCodeStart` | `pkg/providers/claudecode_child.go` | the `claude` child process (a fake `ClaudeCodeProcess` speaking NDJSON; `fakeClaude` in `pkg/engine/compact_claudecode_test.go`) |
+| `providers.AntigravityStart`, `AntigravityDeleteConversation`, `AntigravityListModels` | `pkg/providers/antigravity_child.go`, `antigravity.go` | the `agy` child (a fake `AntigravityProcess` speaking stream-json that calls ask's tools as an MCP client of the loopback server: `fakeAgy` in `antigravity_model_test.go`), conversation cleanup, `agy models` |
 | `plugin.RunGit`, `plugin.HTTPClient`, `plugin.ClaudeHome`, `plugin.Now` | `pkg/plugin` | git, HTTP, `~/.claude`, clock |
 | `runGH` (+ a fresh `ghRepos` cache) | `cmd/ask/github_auth.go` | the gh CLI (`fakeGH` in `github_auth_test.go`) |
 | `dialGitHubMCPSessionFn` | `cmd/ask/issue_provider_github.go` | the GitHub MCP handshake (`withFakeGitHubIssueMCPEndpoint`, `withFakeGitHubMCPEndpoint`) |

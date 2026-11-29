@@ -225,7 +225,7 @@ var (
 
 // builtin is the registration order. The first entry is the default
 // provider for an empty config.
-var builtin = []Provider{Vertex{}, OpenRouter{}, ClaudeCode{}}
+var builtin = []Provider{Vertex{}, OpenRouter{}, ClaudeCode{}, Antigravity{}}
 
 func init() {
 	for _, p := range builtin {

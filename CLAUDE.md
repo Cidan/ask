@@ -46,12 +46,12 @@ ALL OF THE ABOVE IS NOT OPTIONAL. YOU MUST ALWAYS USE THE ABOVE REFERENCES.
 ## What ask is
 
 `ask` is a Bubble Tea v2 TUI coding agent. The agent loop runs in-process
-on Google ADK 2.0 (`google.golang.org/adk/v2`) and the GenAI SDK; the LLM
-providers are Vertex AI Gemini and OpenRouter (`pkg/providers`). There are
-no CLI subprocesses and no loopback MCP server: every tool is native Go,
-and ask is an MCP *client* only. The TUI is `cmd/ask`; the headless
-runtime is `pkg/engine`, re-exported as a library by the root package
-(`ask.Run` in `ask.go`).
+on Google ADK 2.0 (`google.golang.org/adk/v2`) and the GenAI SDK.
+Providers (`pkg/providers`): Vertex AI Gemini, OpenRouter, and Claude Code
+and Antigravity, which fork a vendor CLI as model only. Every tool is
+native Go and runs in ask's loop; ask is an MCP client and serves MCP only
+to its CLI children. The TUI is `cmd/ask`; the headless runtime is
+`pkg/engine`, re-exported as `ask.Run` (`ask.go`).
 
 ## Repo map
 
@@ -60,7 +60,7 @@ runtime is `pkg/engine`, re-exported as a library by the root package
 | `cmd/ask/` | The TUI: one `package main`, one file per concern (tabs, sidebar, screens, overlays, the provider adapter and session goroutine). |
 | `pkg/engine/` | Headless ADK runtime: runner loop, sessions and transcript store, system-prompt assembly (CLAUDE.md, `.claude/rules`, `@`-links), skills, subagents, plugin discovery, the model builder with transient retry, headless workflow runner. |
 | `pkg/tools/` | Every agent tool (file, search, bash + jobs, fetch, web_search, decide, todos, end_turn, workflow_*, search_tools/invoke_tool, artifacts, memory, extensions, MCP client + OAuth + server config, sudo askpass IPC). |
-| `pkg/providers/` | `Provider`/`DecisionProvider` contracts, registries; Vertex, OpenRouter, Gemini decisions; the OpenAI-protocol model, static catalog, models.dev client, merged model metadata and pricing, the steering prompt. |
+| `pkg/providers/` | `Provider`/`DecisionProvider` contracts, registries; Vertex, OpenRouter, Claude Code, Antigravity, Gemini decisions; the OpenAI-protocol model, static catalog, models.dev client, merged model metadata and pricing, the steering prompt. |
 | `pkg/workflow/` | Workflow definitions, the three-scope store, compile to an ADK graph, progress adapter, run tracker, sources. |
 | `pkg/watcher/` | Watchers: definitions, schedules, shared state, lead lock, script runner. |
 | `pkg/plugin/` | Claude Code plugin-marketplace format: manifests, marketplace/plugin state, install, publish, import from Claude. |
@@ -113,8 +113,7 @@ make clean
   via the physical path and drops another path's CMake cache.
 - The whole suite takes about 10 seconds. Tests spawn no subprocesses
   and touch no network or real `$HOME` (`.claude/rules/testing.md`).
-- `./...` also walks into `build/llama.cpp` (a Go package with no
-  tests); that is expected.
+  `./...` also walks `build/llama.cpp` (expected).
 
 ## Conventions
 

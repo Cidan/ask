@@ -9,32 +9,40 @@
 
 <p align="center">
   A Bubble Tea v2 TUI coding agent on Google ADK 2.0.<br />
-  Vertex AI Gemini and OpenRouter, native Go tools, tabs with a task sidebar,<br />
+  Four providers (Vertex AI Gemini, OpenRouter, Claude Code, Antigravity), native Go tools, tabs with a task sidebar,<br />
   inline markdown, images, diffs, kanban issue and PR boards, and agent workflows.
 </p>
 
 <p align="center"><img width="800" alt="ask demo" src="https://vhs.charm.sh/vhs-4bXH7YlhqAMXxv6lqsjjTs.gif" /></p>
 
-`ask` runs the agent loop in-process on [Google ADK 2.0](https://github.com/google/adk-go)
-against Vertex AI Gemini or any model on OpenRouter. There are no CLI
-subprocesses and no loopback MCP server: every tool the agent uses —
-file edits, search, shell, fetch, web search, todos, sub-agents,
-workflows, memory — is native Go, and ask is an MCP *client* to the
-servers you configure. Sessions resume, tabs isolate, shell mode drops
-you into `$SHELL`, project memory lives in a local sqlite-vec store, and
-sixteen themes re-paint the whole UI live.
+`ask` executes the agent loop in-process on
+[Google ADK 2.0](https://github.com/google/adk-go) using Vertex AI Gemini,
+any OpenRouter model, or the models available through a signed-in
+Claude Code or Antigravity (`agy`) account. Every agent tool (file
+edits, search, shell, fetch, web search, todos, sub-agents, workflows,
+and memory) is written in native Go and runs inside ask across all four
+providers: the Claude Code and Antigravity providers fork the vendor CLI
+with the CLI's built-in tools disabled, serve ask's tools to that child
+process, and use the vendor CLI only as a model. ask operates as an MCP
+*client* to the servers you configure. You can resume prior sessions,
+isolate work across tabs, execute commands through `$SHELL` in shell
+mode, persist project memory in a local sqlite-vec store, and switch
+among sixteen themes that update the UI live.
 
 ## Features
 
-- **Two providers, one picker** — Vertex AI Gemini (Application Default
-  Credentials or a service-account key) and OpenRouter (any model it
-  serves, through the OpenAI-compatible API). `Ctrl+M` opens a model
-  picker with a search box, a "Recently used" section, and every
-  provider's models with descriptions, context window, output limit,
-  pricing, and modalities pulled from [models.dev](https://models.dev)
-  and the provider's live listing. Picking a model whose provider has
-  no key yet prompts for it inline. The sidebar shows the running cost
-  of every tab.
+- **Four providers, one picker** — `ask` supports Vertex AI Gemini
+  (Application Default Credentials or a service-account key),
+  OpenRouter (any model available through the OpenAI-compatible API),
+  Claude Code (the signed-in `claude` account), and Antigravity (the
+  signed-in `agy` account: Gemini 4, Claude, and GPT-OSS models).
+  `Ctrl+M` opens a model picker containing a search box, a "Recently
+  used" section, and every provider's models. Each entry displays
+  descriptions, context window, output limit, pricing, and modalities
+  retrieved from [models.dev](https://models.dev) and the provider's
+  live listing. Selecting a model for a provider without a configured
+  key prompts for that key inline. The sidebar displays the running cost
+  of each tab.
 - **Tabs and a task sidebar** — `Ctrl+T` opens a tab with its own agent
   session, shell, MCP clients, history, and cwd. A right-hand column
   shows one card per tab: an LLM-generated title, provider · model,
@@ -137,11 +145,19 @@ Optional:
 |----------|--------------------------------------|----------------------|
 | Vertex AI (default) | `project` (required), `location` (default `global`), `serviceAccountKey` (path; otherwise Application Default Credentials) | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` |
 | OpenRouter | `apiKey`, `baseURL` | `OPENROUTER_API_KEY` |
+| Claude Code | `binary` (default `claude`) | `ASK_CLAUDE_BIN` |
+| Antigravity | `binary` (default `agy`) | `ASK_AGY_BIN` |
 
-Without a service-account key, Vertex uses ADC: `gcloud auth
-application-default login` or the GCE metadata server. The default
-models are `gemini-3.7-flash` on Vertex and `anthropic/claude-3.7-sonnet`
-on OpenRouter; `/effort` picks the reasoning effort.
+When no service-account key is configured, Vertex AI uses Application
+Default Credentials (ADC) via `gcloud auth application-default login`
+or the GCE metadata server. Claude Code and Antigravity use the account
+signed in to each CLI; run `claude` or `agy` once to sign in. The
+default models are `gemini-3.7-flash` for Vertex AI,
+`anthropic/claude-3.7-sonnet` for OpenRouter, `default` for Claude Code,
+and `gemini-4-carbon-medium` for Antigravity. `/effort` sets the
+reasoning effort for Vertex AI, OpenRouter, and Claude Code; `/effort`
+does not apply to Antigravity because Antigravity model ids specify the
+reasoning effort directly (for example, `gemini-4-hydrogen-low`).
 
 ## Usage
 

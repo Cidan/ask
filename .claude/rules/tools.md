@@ -571,7 +571,9 @@ named definition pins one.
 
 ## MCP client (`pkg/tools/mcp*.go`)
 
-ask is an MCP client only (go-sdk v1.7.0). `MCPManager` owns one
+ask is an MCP client of the user's servers (go-sdk v1.7.0); the only MCP
+it serves is its own tools to a provider's CLI child (the Antigravity
+loopback server, `.claude/rules/providers.md`). `MCPManager` owns one
 `mcpServerConn` (one session) per server; transports are stdio (`CommandTransport`),
 `sse`, and streamable `http` (default), chosen by `EffectiveType`.
 
