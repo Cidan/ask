@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,7 @@ type Antigravity struct{}
 
 const (
 	AntigravityProviderID   = "antigravity"
-	AntigravityDefaultModel = "gemini-4-carbon-medium"
+	AntigravityDefaultModel = "gemini-4-carbon"
 	AntigravityCheapModel   = "gemini-4-hydrogen-low"
 
 	AntigravityFieldBinary = "binary"
@@ -38,6 +39,11 @@ const (
 	AntigravityContextWindow  = 1_048_576
 	AntigravityMaxOutputToken = 65_536
 )
+
+// AntigravityEffortOptions are agy's effort levels. A model family offers a
+// subset of them (gemini-4-carbon: low, medium, high), and a pick is clamped
+// to that subset when the child starts: agy rejects a level the family lacks.
+var AntigravityEffortOptions = []string{"low", "medium", "high", "xhigh", "max"}
 
 var antigravitySettings = []SettingField{
 	{
@@ -54,11 +60,10 @@ func (Antigravity) DisplayName() string    { return "Antigravity" }
 func (Antigravity) DefaultModel() string   { return AntigravityDefaultModel }
 func (Antigravity) ModelOptions() []string { return AntigravityModelOptions }
 
-// EffortOptions is empty: an agy model id carries its own effort
-// (gemini-4-carbon-medium, claude-opus-5-5-high), so /effort has nothing to set.
-func (Antigravity) EffortOptions() []string { return nil }
+func (Antigravity) EffortOptions() []string { return AntigravityEffortOptions }
 
-// CheapModel is Gemini 4's lowest tier at its lowest effort. The plan bills by
+// CheapModel is Gemini 4's lowest tier, pinned at its lowest effort so a
+// background call does not inherit the session's /effort. The plan bills by
 // quota, not USD, so the catalog has no prices for CheapestModel to rank.
 func (Antigravity) CheapModel() string { return AntigravityCheapModel }
 
@@ -88,22 +93,90 @@ func (Antigravity) CanonicalModelID(modelID, fallback string) string {
 	return CanonicalAntigravityModelID(modelID, fallback)
 }
 
-// CallOptions sets nothing: the model id already names the effort, and agy
-// takes no sampling parameters from its caller.
+// CallOptions rides ask's effort onto a ThinkingConfig; the adapter reads the
+// resulting ThinkingLevel back into a --effort flag when it starts the child.
 func (Antigravity) CallOptions(modelID, effort string) (*genai.GenerateContentConfig, *float64) {
-	return &genai.GenerateContentConfig{}, nil
+	cfg := &genai.GenerateContentConfig{}
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if e == "" || e == "off" {
+		return cfg, nil
+	}
+	cfg.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: true, ThinkingLevel: genai.ThinkingLevel(strings.ToUpper(e))}
+	return cfg, nil
 }
 
 func (Antigravity) SupportsImages(modelID string) bool {
-	return CatalogSupportsImages(AntigravityProviderID, modelID, true)
+	return CatalogSupportsImages(AntigravityProviderID, antigravityCatalogID(modelID), true)
 }
 
 func (Antigravity) ContextWindow(modelID string) int64 {
-	return CatalogContextWindow(AntigravityProviderID, modelID, antigravityFamilyWindow(modelID))
+	return CatalogContextWindow(AntigravityProviderID, antigravityCatalogID(modelID), antigravityFamilyWindow(modelID))
 }
 
 func (Antigravity) MaxOutputTokens(modelID string) int64 {
-	return CatalogDefaultMaxTokens(AntigravityProviderID, modelID, AntigravityMaxOutputToken)
+	return CatalogDefaultMaxTokens(AntigravityProviderID, antigravityCatalogID(modelID), AntigravityMaxOutputToken)
+}
+
+// agySplitEffort splits a pinned model id — one `agy models` lists, with the
+// effort as its last component (gemini-4-hydrogen-low) — into its family and
+// level. agy refuses --effort alongside a pinned id.
+func agySplitEffort(modelID string) (family, level string, ok bool) {
+	id := strings.TrimSpace(modelID)
+	for _, l := range AntigravityEffortOptions {
+		if f, found := strings.CutSuffix(id, "-"+l); found && f != "" {
+			return f, l, true
+		}
+	}
+	return id, "", false
+}
+
+// antigravityCatalogID is the static-catalog entry describing modelID: the id
+// itself, else the family of a pinned id.
+func antigravityCatalogID(modelID string) string {
+	if _, ok := CatalogModel(AntigravityProviderID, modelID); ok {
+		return modelID
+	}
+	if family, _, ok := agySplitEffort(modelID); ok {
+		if _, ok := CatalogModel(AntigravityProviderID, family); ok {
+			return family
+		}
+	}
+	return modelID
+}
+
+// antigravityLevels returns the effort levels modelID offers, from the live
+// listing, else the static catalog; known is false when neither lists it.
+func antigravityLevels(modelID string) (levels []string, known bool) {
+	if m, ok := cachedAntigravityMeta(modelID); ok {
+		return m.ReasoningLevels, true
+	}
+	if m, ok := CatalogModel(AntigravityProviderID, modelID); ok {
+		return m.ReasoningLevels, true
+	}
+	return nil, false
+}
+
+// agyEffortFlag is the --effort a child on modelID starts with for ask's
+// effort: none for an unset effort, a pinned id, or a model that offers no
+// levels; otherwise the effort clamped to the family's levels, or passed
+// through for a model no listing describes.
+func agyEffortFlag(modelID, effort string) string {
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if e == "" || e == "off" {
+		return ""
+	}
+	if _, _, pinned := agySplitEffort(modelID); pinned {
+		return ""
+	}
+	levels, known := antigravityLevels(modelID)
+	switch {
+	case !known:
+		return e
+	case len(levels) == 0:
+		return ""
+	default:
+		return clampEffortToSet(e, levels)
+	}
 }
 
 // antigravityFamilyWindow is the window of a model id the static catalog does
@@ -122,20 +195,61 @@ func antigravityFamilyWindow(modelID string) int64 {
 	}
 }
 
-// ListModels returns the account's live model list from `agy models`, which
-// answers locally from the signed-in account without running a turn. Falls
-// back to the static catalog on a failure so the picker is never empty.
+// ListModels returns the account's model families from `agy models`, which
+// answers locally from the signed-in account without running a turn. agy
+// lists one id per effort (gemini-4-carbon-low, -medium, -high); they fold
+// into one family whose levels /effort picks from. Falls back to the static
+// catalog on a failure so the picker is never empty.
 func (Antigravity) ListModels(ctx context.Context, pc config.ProviderConfig) ([]string, error) {
 	entries, err := AntigravityListModels(ctx, AntigravityResolveBinary(pc))
 	if err != nil || len(entries) == 0 {
 		return AntigravityModelOptions, err
 	}
-	ids := make([]string, len(entries))
-	for i, e := range entries {
-		ids[i] = e.ID
+	families := groupAntigravityModels(entries)
+	ids := make([]string, len(families))
+	for i, f := range families {
+		ids[i] = f.ID
 	}
-	cacheAntigravityMeta(entries)
+	cacheAntigravityMeta(families)
 	return ids, nil
+}
+
+// antigravityFamily is one picker entry: a model family and the effort levels
+// agy lists for it, lowest first. A model listed without an effort suffix
+// (gemini-pro-orchestrator) is a family of its own with no levels.
+type antigravityFamily struct {
+	ID     string
+	Name   string
+	Levels []string
+}
+
+// groupAntigravityModels folds `agy models` lines into families, in the order
+// each family first appears.
+func groupAntigravityModels(entries []AntigravityModelEntry) []antigravityFamily {
+	var out []antigravityFamily
+	index := map[string]int{}
+	for _, e := range entries {
+		family, level, pinned := agySplitEffort(e.ID)
+		name := e.Name
+		if pinned {
+			if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
+				name = name[:i]
+			}
+		}
+		i, seen := index[family]
+		if !seen {
+			index[family] = len(out)
+			out = append(out, antigravityFamily{ID: family, Name: name})
+			i = len(out) - 1
+		}
+		if pinned && !slices.Contains(out[i].Levels, level) {
+			out[i].Levels = append(out[i].Levels, level)
+		}
+	}
+	for i := range out {
+		slices.SortFunc(out[i].Levels, func(a, b string) int { return effortRank[a] - effortRank[b] })
+	}
+	return out
 }
 
 // AntigravityModelEntry is one line of `agy models`: the id `--model` takes and
@@ -196,29 +310,35 @@ func agyLastLine(s string) string {
 }
 
 // antigravityMeta is the in-memory cache of the live model listing, keyed by
-// model id. In memory only, like OpenRouter's — the picker must never block
+// family id. In memory only, like OpenRouter's — the picker must never block
 // on a spawn.
 var antigravityMeta = struct {
 	mu   sync.RWMutex
-	byID map[string]AntigravityModelEntry
-}{byID: map[string]AntigravityModelEntry{}}
+	byID map[string]antigravityFamily
+}{byID: map[string]antigravityFamily{}}
 
-func cacheAntigravityMeta(entries []AntigravityModelEntry) {
+func cacheAntigravityMeta(families []antigravityFamily) {
 	antigravityMeta.mu.Lock()
 	defer antigravityMeta.mu.Unlock()
-	for _, e := range entries {
-		antigravityMeta.byID[e.ID] = e
+	for _, f := range families {
+		antigravityMeta.byID[f.ID] = f
 	}
 }
 
 func cachedAntigravityMeta(modelID string) (ModelMeta, bool) {
 	antigravityMeta.mu.RLock()
 	defer antigravityMeta.mu.RUnlock()
-	e, ok := antigravityMeta.byID[modelID]
+	f, ok := antigravityMeta.byID[modelID]
 	if !ok {
 		return ModelMeta{}, false
 	}
-	return ModelMeta{ID: e.ID, Name: e.Name, ContextWindow: antigravityFamilyWindow(e.ID)}, true
+	return ModelMeta{
+		ID:              f.ID,
+		Name:            f.Name,
+		ContextWindow:   antigravityFamilyWindow(f.ID),
+		Reasoning:       len(f.Levels) > 0,
+		ReasoningLevels: slices.Clone(f.Levels),
+	}, true
 }
 
 var (

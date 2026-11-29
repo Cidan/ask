@@ -266,8 +266,9 @@ func agySessionEnv() []string {
 // agyArgv builds the flags for one child: stream-json both ways, the
 // generated agent, ask's MCP server pre-approved, slash commands off (a user
 // message starting with "/" is text, not an agy command), and a private log.
-// A non-empty conversation resumes it instead of starting a new one.
-func agyArgv(modelID, logFile, conversation string) []string {
+// A non-empty effort is passed as --effort (see agyEffortFlag); a non-empty
+// conversation resumes it instead of starting a new one.
+func agyArgv(modelID, effort, logFile, conversation string) []string {
 	settings, _ := json.Marshal(map[string]any{
 		"permissions": map[string]any{"allow": []string{"mcp(" + agyMCPServerName + "/*)"}},
 	})
@@ -281,6 +282,9 @@ func agyArgv(modelID, logFile, conversation string) []string {
 	}
 	if m := strings.TrimSpace(modelID); m != "" {
 		argv = append(argv, "--model", m)
+	}
+	if effort != "" {
+		argv = append(argv, "--effort", effort)
 	}
 	if conversation != "" {
 		argv = append(argv, "--conversation", conversation)

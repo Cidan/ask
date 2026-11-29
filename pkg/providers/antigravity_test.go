@@ -29,11 +29,11 @@ func TestAntigravity_IdentityAndOptions(t *testing.T) {
 	if len(opts) == 0 || opts[0] != p.DefaultModel() {
 		t.Fatalf("ModelOptions = %v, want the default model first", opts)
 	}
-	if !slices.Contains(opts, p.CheapModel()) {
-		t.Errorf("cheap model %q is not in the catalog", p.CheapModel())
+	if family, level, pinned := agySplitEffort(p.CheapModel()); !pinned || level != "low" || !slices.Contains(opts, family) {
+		t.Errorf("cheap model %q must pin the lowest effort of a catalog family", p.CheapModel())
 	}
-	if p.EffortOptions() != nil {
-		t.Errorf("EffortOptions = %v; agy model ids carry their own effort", p.EffortOptions())
+	if !slices.Equal(p.EffortOptions(), []string{"low", "medium", "high", "xhigh", "max"}) {
+		t.Errorf("EffortOptions = %v", p.EffortOptions())
 	}
 	if CheapestModel(AntigravityProviderID) != AntigravityCheapModel {
 		t.Errorf("CheapestModel = %q, want %q", CheapestModel(AntigravityProviderID), AntigravityCheapModel)
@@ -42,9 +42,14 @@ func TestAntigravity_IdentityAndOptions(t *testing.T) {
 	if len(s) != 1 || s[0].Key != AntigravityFieldBinary || s[0].EnvKey != AntigravityEnvBinary || s[0].Default != "agy" || s[0].Secret {
 		t.Fatalf("Settings = %+v", s)
 	}
-	cfg, _ := p.CallOptions("gemini-3.8-flash-low", "high")
-	if cfg == nil || cfg.ThinkingConfig != nil {
-		t.Errorf("CallOptions = %+v; the model id names the effort", cfg)
+	cfg, _ := p.CallOptions("gemini-4-carbon", "high")
+	if cfg == nil || cfg.ThinkingConfig == nil || cfg.ThinkingConfig.ThinkingLevel != "HIGH" {
+		t.Errorf("CallOptions(high) = %+v; the adapter reads the effort back off the ThinkingLevel", cfg)
+	}
+	for _, e := range []string{"", "off"} {
+		if cfg, _ := p.CallOptions("gemini-4-carbon", e); cfg == nil || cfg.ThinkingConfig != nil {
+			t.Errorf("CallOptions(%q) = %+v, want no effort", e, cfg)
+		}
 	}
 	if got := p.CanonicalModelID("", ""); got != AntigravityDefaultModel {
 		t.Errorf("empty id canonicalized to %q", got)
@@ -60,8 +65,11 @@ func TestAntigravity_Limits(t *testing.T) {
 		id     string
 		window int64
 	}{
+		{"gemini-4-carbon", AntigravityContextWindow},
 		{"gemini-3.8-flash-medium", AntigravityContextWindow},
+		{"claude-opus-5-5", 200_000},
 		{"claude-opus-5-5-high", 200_000},
+		{"gpt-oss-120b", 131_072},
 		{"gpt-oss-120b-medium", 131_072},
 		{"gemini-9-unlisted-low", AntigravityContextWindow},
 		{"claude-unlisted", 200_000},
@@ -72,10 +80,10 @@ func TestAntigravity_Limits(t *testing.T) {
 			t.Errorf("ContextWindow(%s) = %d, want %d", c.id, got, c.window)
 		}
 	}
-	if !p.SupportsImages("gemini-3.8-flash-low") || p.SupportsImages("gpt-oss-120b-medium") {
-		t.Error("image support must follow the catalog")
+	if !p.SupportsImages("gemini-3.8-flash") || p.SupportsImages("gpt-oss-120b") || p.SupportsImages("gpt-oss-120b-medium") {
+		t.Error("image support must follow the catalog, for a family and for a pinned id of it")
 	}
-	if p.MaxOutputTokens("claude-sonnet-5-5-low") != 64_000 || p.MaxOutputTokens("unlisted") != AntigravityMaxOutputToken {
+	if p.MaxOutputTokens("claude-sonnet-5-5") != 64_000 || p.MaxOutputTokens("claude-sonnet-5-5-low") != 64_000 || p.MaxOutputTokens("unlisted") != AntigravityMaxOutputToken {
 		t.Error("MaxOutputTokens must follow the catalog, else the default")
 	}
 }
@@ -124,21 +132,41 @@ func isType[T any](v any) bool {
 
 func TestAntigravity_ListModels(t *testing.T) {
 	prev := AntigravityListModels
-	t.Cleanup(func() { AntigravityListModels = prev })
+	antigravityMeta.mu.Lock()
+	saved := antigravityMeta.byID
+	antigravityMeta.byID = map[string]antigravityFamily{}
+	antigravityMeta.mu.Unlock()
+	t.Cleanup(func() {
+		AntigravityListModels = prev
+		antigravityMeta.mu.Lock()
+		antigravityMeta.byID = saved
+		antigravityMeta.mu.Unlock()
+	})
 
+	listing := "Fetching available models...\n" +
+		"gemini-9-zinc-xhigh\tGemini 9 Zinc (XHigh)\n" +
+		"gemini-9-zinc-low\tGemini 9 Zinc (Low)\n" +
+		"gemini-9-zinc-high\tGemini 9 Zinc (High)\n" +
+		"gemini-pro-orchestrator\tOrchestrator (Carbon)\n" +
+		"claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n" +
+		"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n" +
+		"not a model line\n"
 	AntigravityListModels = func(context.Context, string) ([]AntigravityModelEntry, error) {
-		return parseAntigravityModels("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\nnot a model line\n"), nil
+		return parseAntigravityModels(listing), nil
 	}
 	ids, err := Antigravity{}.ListModels(context.Background(), config.ProviderConfig{})
-	if err != nil || !slices.Equal(ids, []string{"gemini-4-neon-high", "claude-opus-5-5-low"}) {
-		t.Fatalf("ListModels = %v, %v", ids, err)
+	if err != nil || !slices.Equal(ids, []string{"gemini-9-zinc", "gemini-pro-orchestrator", "claude-opus-5-5"}) {
+		t.Fatalf("ListModels = %v, %v; want one entry per family, in listing order", ids, err)
 	}
-	meta, ok := ModelMetaFor(AntigravityProviderID, "gemini-4-neon-high")
-	if !ok || meta.Name != "Gemini 4 Neon (High)" || meta.ContextWindow != AntigravityContextWindow {
-		t.Fatalf("ModelMetaFor(live id) = %+v, %v", meta, ok)
+	meta, ok := ModelMetaFor(AntigravityProviderID, "gemini-9-zinc")
+	if !ok || meta.Name != "Gemini 9 Zinc" || meta.ContextWindow != AntigravityContextWindow || !slices.Equal(meta.ReasoningLevels, []string{"low", "high", "xhigh"}) {
+		t.Fatalf("ModelMetaFor(live family) = %+v, %v", meta, ok)
 	}
-	if meta, ok := ModelMetaFor(AntigravityProviderID, "claude-opus-5-5-low"); !ok || meta.ContextWindow != 200_000 {
-		t.Fatalf("ModelMetaFor(catalog id) = %+v, %v; the catalog window must stand", meta, ok)
+	if meta, ok := ModelMetaFor(AntigravityProviderID, "gemini-pro-orchestrator"); !ok || len(meta.ReasoningLevels) != 0 || meta.Name != "Orchestrator (Carbon)" {
+		t.Fatalf("a model listed without an effort = %+v, %v; it is a family with no levels", meta, ok)
+	}
+	if meta, ok := ModelMetaFor(AntigravityProviderID, "claude-opus-5-5"); !ok || meta.ContextWindow != 200_000 || !slices.Equal(meta.ReasoningLevels, []string{"low", "medium"}) {
+		t.Fatalf("ModelMetaFor(catalog family) = %+v, %v; the catalog window stands, the live levels win", meta, ok)
 	}
 
 	AntigravityListModels = func(context.Context, string) ([]AntigravityModelEntry, error) {
@@ -151,12 +179,12 @@ func TestAntigravity_ListModels(t *testing.T) {
 }
 
 func TestAgyArgvAndEnv(t *testing.T) {
-	argv := agyArgv("claude-opus-5-5-high", "/p/agy.log", "")
+	argv := agyArgv("claude-opus-5-5", "high", "/p/agy.log", "")
 	want := []string{
 		"--input-format", "stream-json", "--output-format", "stream-json",
 		"--agent", "ask", "--log-file", "/p/agy.log", "--disable-slash-commands",
 		"--settings", `{"permissions":{"allow":["mcp(ask/*)"]}}`,
-		"--model", "claude-opus-5-5-high",
+		"--model", "claude-opus-5-5", "--effort", "high",
 	}
 	if !slices.Equal(argv, want) {
 		t.Fatalf("argv = %q\nwant %q", argv, want)
@@ -164,7 +192,10 @@ func TestAgyArgvAndEnv(t *testing.T) {
 	if slices.Contains(argv, "-p") {
 		t.Error("-p would take the next flag as its prompt")
 	}
-	resumed := agyArgv("m", "/l", "11111111-2222-4333-8444-555555555555")
+	if slices.Contains(agyArgv("gemini-4-carbon", "", "/l", ""), "--effort") {
+		t.Error("an unset effort must leave the choice to agy")
+	}
+	resumed := agyArgv("m", "", "/l", "11111111-2222-4333-8444-555555555555")
 	if i := slices.Index(resumed, "--conversation"); i < 0 || resumed[i+1] != "11111111-2222-4333-8444-555555555555" {
 		t.Fatalf("resume argv = %q", resumed)
 	}
@@ -177,6 +208,45 @@ func TestAgyArgvAndEnv(t *testing.T) {
 	}
 	if len(filterPrefix(env, "HERDR_")) != 0 {
 		t.Error("herdr's pane variables must not reach the child")
+	}
+}
+
+// TestAgyEffortFlag covers how ask's effort becomes agy's --effort: clamped
+// to the levels a family offers, dropped for a pinned id (agy rejects
+// --effort beside one) and for a model with no levels, passed through for a
+// model no listing describes.
+func TestAgyEffortFlag(t *testing.T) {
+	cases := []struct {
+		model, effort, want string
+	}{
+		{"gemini-4-hydrogen", "xhigh", "xhigh"},
+		{"gemini-4-carbon", "xhigh", "high"},
+		{"gemini-4-carbon", "max", "high"},
+		{"gemini-4-carbon", "LOW", "low"},
+		{"gemini-4-carbon", "minimal", "low"},
+		{"gpt-oss-120b", "high", "medium"},
+		{"gemini-4-carbon", "", ""},
+		{"gemini-4-carbon", "off", ""},
+		{"gemini-4-hydrogen-low", "high", ""},
+		{"gemini-pro-orchestrator", "high", ""},
+		{"gemini-9-unknown", "high", "high"},
+	}
+	for _, c := range cases {
+		if got := agyEffortFlag(c.model, c.effort); got != c.want {
+			t.Errorf("agyEffortFlag(%q, %q) = %q, want %q", c.model, c.effort, got, c.want)
+		}
+	}
+	for id, want := range map[string][2]string{
+		"gemini-4-hydrogen-low":       {"gemini-4-hydrogen", "low"},
+		"gpt-oss-120b-medium":         {"gpt-oss-120b", "medium"},
+		"gemini-4-neon-xhigh":         {"gemini-4-neon", "xhigh"},
+		"gemini-3.1-pro-low-thinking": {"gemini-3.1-pro-low-thinking", ""},
+		"gemini-pro-orchestrator":     {"gemini-pro-orchestrator", ""},
+	} {
+		family, level, _ := agySplitEffort(id)
+		if family != want[0] || level != want[1] {
+			t.Errorf("agySplitEffort(%q) = %q, %q", id, family, level)
+		}
 	}
 }
 

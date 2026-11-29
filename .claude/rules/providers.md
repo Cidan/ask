@@ -186,11 +186,33 @@ implement `ModelLister`.
   default `agy`); no `Secret` — auth is whatever `agy` is signed in as; a
   child with no login prints `Authentication required` on stderr, which
   `readStep` turns into `errAgySignIn` at once instead of agy's 60s
-  browser wait. Model ids carry their effort (`gemini-4-hydrogen-low`), so
-  `EffortOptions` is nil and `CallOptions` sets nothing. Default
-  `gemini-4-carbon-medium`, `CheapModel` `gemini-4-hydrogen-low`;
-  `ListModels` parses `agy models` (`<id>\t<name>`) and caches names for
-  `ModelMetaFor`; windows by family (`antigravityFamilyWindow`). **No
+  browser wait. **Models and effort:** `agy models` lists one id per
+  effort (`gemini-4-carbon-low`, `-medium`, `-high`); `ListModels` folds
+  them into families (`groupAntigravityModels`) and caches each family's
+  name and levels for `ModelMetaFor`, so the picker shows
+  `gemini-4-carbon` and `/effort` picks the level. A model listed without
+  an effort suffix (the orchestrators) is a family with no levels.
+  `EffortOptions` is `low medium high xhigh max`; `CallOptions` rides the
+  effort on a `ThinkingLevel` (as Claude Code's), and `agyEffortFlag`
+  turns it into `--effort`, clamped to the family's levels (agy rejects a
+  level the family lacks — carbon has no `xhigh`), omitted when unset, for
+  a family with no levels, and for a pinned id (`agySplitEffort`: agy
+  rejects `--effort` beside `gemini-4-hydrogen-low`), passed through for a
+  family no listing describes. A child keeps its effort; a request at
+  another effort resumes the conversation (`--conversation`) in a child
+  started at the new one, at the next user message (the TUI restarts the
+  session on `/effort` anyway). Default `gemini-4-carbon` (agy's own
+  default effort is medium), `CheapModel` the pinned
+  `gemini-4-hydrogen-low`, so background calls never inherit `/effort`.
+  Limits come from the family's catalog entry, for a pinned id too
+  (`antigravityCatalogID`), else by prefix (`antigravityFamilyWindow`).
+  **Tool output cap:** agy keeps about 10 KB of an MCP result (head and
+  tail, per result, not per content block) and writes the whole of it
+  under `brain/<conversation>/.system_generated/steps/`, telling the model
+  so; no setting raises the cap (`--settings` rejects unknown keys, and
+  the MCP server keys are `command args env cwd url serverUrl headers
+  oauth authProviderType disabled enabledTools disabledTools tools
+  timeoutSeconds variables description`). **No
   built-ins:** each child runs a generated custom agent,
   `<private dir>/workspace/.agents/agents/ask/agent.md` (`--agent ask`),
   with `excludeDefaultComponents`, `inheritMcp: false`,

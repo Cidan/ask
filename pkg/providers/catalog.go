@@ -149,34 +149,22 @@ var defaultClaudeCodeModels = []ModelInfo{
 // ClaudeCodeModelOptions are the catalog ids the picker shows for Claude Code.
 var ClaudeCodeModelOptions = CatalogModelIDs(ClaudeCodeProviderID)
 
-// defaultAntigravityModels are the ids a signed-in `agy` lists, effort
-// suffix included (agy takes no separate effort). The live `agy models`
-// listing is per account and wins; these are the offline floor.
+// defaultAntigravityModels are the model families a signed-in `agy` lists,
+// with the effort levels each offers (agy lists one id per level; ListModels
+// folds them). The live `agy models` listing is per account and wins; these
+// are the offline floor. Orchestrators take no effort.
 var defaultAntigravityModels = []ModelInfo{
-	{ID: "gemini-4-carbon-medium", Name: "Gemini 4 Carbon (Medium)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-carbon-low", Name: "Gemini 4 Carbon (Low)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-carbon-high", Name: "Gemini 4 Carbon (High)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-neon-low", Name: "Gemini 4 Neon (Low)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-neon-medium", Name: "Gemini 4 Neon (Medium)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-neon-xhigh", Name: "Gemini 4 Neon (XHigh)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-argon-low", Name: "Gemini 4 Argon (Low)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-argon-medium", Name: "Gemini 4 Argon (Medium)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-argon-high", Name: "Gemini 4 Argon (High)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-hydrogen-low", Name: "Gemini 4 Hydrogen (Low)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-hydrogen-medium", Name: "Gemini 4 Hydrogen (Medium)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-hydrogen-high", Name: "Gemini 4 Hydrogen (High)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-4-hydrogen-xhigh", Name: "Gemini 4 Hydrogen (XHigh)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-3.8-flash-low", Name: "Gemini 3.8 Flash (Low)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-3.8-flash-medium", Name: "Gemini 3.8 Flash (Medium)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "gemini-3.8-flash-high", Name: "Gemini 3.8 Flash (High)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
-	{ID: "claude-opus-5-5-low", Name: "Claude Opus 5.5 (Low)", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true},
-	{ID: "claude-opus-5-5-medium", Name: "Claude Opus 5.5 (Medium)", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true},
-	{ID: "claude-opus-5-5-high", Name: "Claude Opus 5.5 (High)", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true},
-	{ID: "claude-sonnet-5-5-low", Name: "Claude Sonnet 5.5 (Low)", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true},
-	{ID: "claude-sonnet-5-5-medium", Name: "Claude Sonnet 5.5 (Medium)", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true},
-	{ID: "claude-sonnet-5-5-high", Name: "Claude Sonnet 5.5 (High)", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true},
-	{ID: "gpt-oss-120b-medium", Name: "GPT-OSS 120B (Medium)", ContextWindow: 131_072, DefaultMaxTokens: 32_768},
+	{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "gemini-4-neon", Name: "Gemini 4 Neon", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high", "xhigh"}},
+	{ID: "gemini-4-argon", Name: "Gemini 4 Argon", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "gemini-4-hydrogen", Name: "Gemini 4 Hydrogen", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high", "xhigh"}},
+	{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "claude-opus-5-5", Name: "Claude Opus 5.5", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "gpt-oss-120b", Name: "GPT-OSS 120B", ContextWindow: 131_072, DefaultMaxTokens: 32_768, ReasoningLevels: []string{"medium"}},
+	{ID: "gemini-pro-orchestrator", Name: "Orchestrator (Carbon)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
+	{ID: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
+	{ID: "gemini-pro-orchestrator-argon", Name: "Orchestrator (Argon)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
 }
 
 // AntigravityModelOptions are the catalog ids the picker shows for Antigravity.

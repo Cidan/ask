@@ -148,16 +148,17 @@ Optional:
 | Claude Code | `binary` (default `claude`) | `ASK_CLAUDE_BIN` |
 | Antigravity | `binary` (default `agy`) | `ASK_AGY_BIN` |
 
-When no service-account key is configured, Vertex AI uses Application
-Default Credentials (ADC) via `gcloud auth application-default login`
-or the GCE metadata server. Claude Code and Antigravity use the account
-signed in to each CLI; run `claude` or `agy` once to sign in. The
-default models are `gemini-3.7-flash` for Vertex AI,
-`anthropic/claude-3.7-sonnet` for OpenRouter, `default` for Claude Code,
-and `gemini-4-carbon-medium` for Antigravity. `/effort` sets the
-reasoning effort for Vertex AI, OpenRouter, and Claude Code; `/effort`
-does not apply to Antigravity because Antigravity model ids specify the
-reasoning effort directly (for example, `gemini-4-hydrogen-low`).
+By default, ask uses `gemini-3.7-flash` on Vertex AI,
+`anthropic/claude-3.7-sonnet` on OpenRouter, `default` on Claude Code,
+and `gemini-4-carbon` on Antigravity. `/effort` configures the reasoning
+effort for every provider; on Antigravity, ask clamps the selected level
+to the levels supported by the model family (for example,
+`gemini-4-carbon` supports low, medium, and high). When no
+service-account key is configured, Vertex AI authenticates with
+Application Default Credentials (ADC) from `gcloud auth
+application-default login` or the GCE metadata server. Claude Code and
+Antigravity authenticate with the account signed in to each CLI; run
+`claude` or `agy` once to sign in.
 
 ## Usage
 

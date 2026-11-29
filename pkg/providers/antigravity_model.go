@@ -72,6 +72,10 @@ type antigravityModel struct {
 	toolsKey  string
 	serverKey string
 	rebase    bool
+	// effort is the --effort the latest request asks for; childEffort the
+	// one the running child started with.
+	effort      string
+	childEffort string
 	// consumed marks the last request content the child has been sent.
 	consumed ccMark
 	// pending maps a yielded FunctionCall id to the call agy is blocked on.
@@ -157,6 +161,7 @@ func (m *antigravityModel) send(req *model.LLMRequest) error {
 	if err := m.ensureLocked(); err != nil {
 		return err
 	}
+	m.effort = agyEffortFlag(m.modelID, reqEffort(req))
 	tools := ccToolsFromRequest(reqTools(req))
 	key := agyToolsKey(tools)
 	if key != m.serverKey {
@@ -280,7 +285,7 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 		delete(m.pending, id)
 	}
 	if strings.TrimSpace(text) != "" {
-		if m.inTurn || len(m.pending) > 0 {
+		if m.inTurn || len(m.pending) > 0 || (m.conn != nil && m.childEffort != m.effort) {
 			m.interruptLocked()
 		}
 		if m.conn == nil {
@@ -361,7 +366,7 @@ func (m *antigravityModel) rebuildLocked(req *model.LLMRequest, tools []ccTool, 
 // spawnLocked starts a child on the agent in the private workspace, resuming
 // conversation when it is set.
 func (m *antigravityModel) spawnLocked(conversation string) error {
-	argv := agyArgv(m.modelID, filepath.Join(m.dir, "agy.log"), conversation)
+	argv := agyArgv(m.modelID, m.effort, filepath.Join(m.dir, "agy.log"), conversation)
 	conn, err := agyDial(AntigravityStartArgs{
 		Binary: m.binary,
 		Argv:   argv,
@@ -372,6 +377,7 @@ func (m *antigravityModel) spawnLocked(conversation string) error {
 		return err
 	}
 	m.conn = conn
+	m.childEffort = m.effort
 	m.pending = map[string]*agyCall{}
 	return nil
 }

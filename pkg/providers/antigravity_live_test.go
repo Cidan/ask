@@ -25,7 +25,7 @@ import (
 //
 //	ASK_AGY_LIVE=1 go test ./pkg/providers/ -run AntigravityLive -v
 
-const agyLiveModel = "gemini-4-hydrogen-low"
+const agyLiveModel = "gemini-4-hydrogen"
 
 func agyLive(t *testing.T) {
 	t.Helper()
@@ -63,11 +63,20 @@ func agyLiveStep(t *testing.T, ctx context.Context, m *antigravityModel, req *mo
 	return text, calls, last
 }
 
+// agyLiveRequest is a request at effort, the way a session builds one.
+func agyLiveRequest(sys string, tools []*genai.Tool, effort string, contents ...*genai.Content) *model.LLMRequest {
+	req := agyRequest(sys, tools, contents...)
+	cfg, _ := Antigravity{}.CallOptions(agyLiveModel, effort)
+	req.Config.ThinkingConfig = cfg.ThinkingConfig
+	return req
+}
+
 // TestAntigravityLive_Session runs one model through what a tab does: a tool
 // turn in lock-step, a follow-up on the same child, an interrupt mid-tool
-// with the next message resuming the conversation, a compaction rebuild that
-// carries the history, a tool-rendered image, and Close deleting every
-// conversation its children saved.
+// with the next message resuming the conversation, an effort change that
+// resumes it at the new effort, a compaction rebuild that carries the
+// history, a tool-rendered image, and Close deleting every conversation its
+// children saved.
 func TestAntigravityLive_Session(t *testing.T) {
 	agyLive(t)
 	m := newAntigravityModel("agy", agyLiveModel, nil)
@@ -92,9 +101,10 @@ func TestAntigravityLive_Session(t *testing.T) {
 		},
 	}}}
 	sys := "You are a terse test agent. Use your tools exactly as asked and answer in one short sentence."
+	effort := "low"
 
 	history := []*genai.Content{userContent("Look up the secret code for Ada with lookup_code, then tell me the code.")}
-	_, calls, resp := agyLiveStep(t, ctx, m, agyRequest(sys, tools, history...))
+	_, calls, resp := agyLiveStep(t, ctx, m, agyLiveRequest(sys, tools, effort, history...))
 	if len(calls) != 1 || calls[0].Name != "lookup_code" {
 		t.Fatalf("turn 1 calls = %+v", calls)
 	}
@@ -103,7 +113,7 @@ func TestAntigravityLive_Session(t *testing.T) {
 	}
 	history = append(history, &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: calls[0]}}},
 		&genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: calls[0].ID, Name: calls[0].Name, Response: map[string]any{"content": "The code for Ada is PELICAN-7."}}}}})
-	text, calls, _ := agyLiveStep(t, ctx, m, agyRequest(sys, tools, history...))
+	text, calls, _ := agyLiveStep(t, ctx, m, agyLiveRequest(sys, tools, effort, history...))
 	if len(calls) != 0 || !strings.Contains(text, "PELICAN") {
 		t.Fatalf("turn 1 final = %q, %+v", text, calls)
 	}
@@ -111,7 +121,7 @@ func TestAntigravityLive_Session(t *testing.T) {
 	t.Logf("turn 1: %q (conversation %s)", text, firstConv)
 
 	history = append(history, agyModelText(text), userContent("Look up the code for Grace with lookup_code."))
-	_, calls, _ = agyLiveStep(t, ctx, m, agyRequest(sys, tools, history...))
+	_, calls, _ = agyLiveStep(t, ctx, m, agyLiveRequest(sys, tools, effort, history...))
 	if len(calls) != 1 {
 		t.Fatalf("turn 2 calls = %+v", calls)
 	}
@@ -121,15 +131,24 @@ func TestAntigravityLive_Session(t *testing.T) {
 	}
 	history = append(history, &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: calls[0]}}},
 		userContent("Never mind Grace. What was Ada's code? Answer without tools."))
-	text, _, _ = agyLiveStep(t, ctx, m, agyRequest(sys, tools, history...))
+	text, _, _ = agyLiveStep(t, ctx, m, agyLiveRequest(sys, tools, effort, history...))
 	if !strings.Contains(text, "PELICAN") || m.conversation != firstConv {
 		t.Fatalf("after the interrupt: %q in %s, want the resumed conversation %s", text, m.conversation, firstConv)
 	}
 	t.Logf("resumed: %q", text)
 
+	effort = "high"
+	history = append(history, agyModelText(text), userContent("Repeat Ada's code once more, without tools."))
+	text, _, _ = agyLiveStep(t, ctx, m, agyLiveRequest(sys, tools, effort, history...))
+	if !strings.Contains(text, "PELICAN") || m.conversation != firstConv || m.childEffort != "high" {
+		t.Fatalf("after an effort change: %q in %s at %q, want %s at high", text, m.conversation, m.childEffort, firstConv)
+	}
+	t.Logf("at high effort: %q", text)
+	effort = "low"
+
 	m.RebaseHistory()
 	history = append(history, agyModelText(text), userContent("Call show_picture and tell me the dominant color of the image it returns, in one word."))
-	_, calls, _ = agyLiveStep(t, ctx, m, agyRequest(sys, tools, history...))
+	_, calls, _ = agyLiveStep(t, ctx, m, agyLiveRequest(sys, tools, effort, history...))
 	if len(calls) != 1 || calls[0].Name != "show_picture" {
 		t.Fatalf("rebuilt turn calls = %+v", calls)
 	}
@@ -140,7 +159,7 @@ func TestAntigravityLive_Session(t *testing.T) {
 	history = append(history, &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: calls[0]}}},
 		&genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: calls[0].ID, Name: calls[0].Name, Response: map[string]any{"content": "rendered"}}}}},
 		&genai.Content{Role: "user", Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "image/png", Data: pic}}}})
-	text, _, _ = agyLiveStep(t, ctx, m, agyRequest(sys, tools, history...))
+	text, _, _ = agyLiveStep(t, ctx, m, agyLiveRequest(sys, tools, effort, history...))
 	if !strings.Contains(strings.ToLower(text), "red") {
 		t.Fatalf("image turn = %q, want red", text)
 	}

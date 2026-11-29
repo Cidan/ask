@@ -455,6 +455,64 @@ func TestAntigravityModel_LockStepToolCall(t *testing.T) {
 	}
 }
 
+func agyRequestAt(effort string, contents ...*genai.Content) *model.LLMRequest {
+	req := agyRequest("s", nil, contents...)
+	cfg, _ := Antigravity{}.CallOptions("", effort)
+	req.Config.ThinkingConfig = cfg.ThinkingConfig
+	return req
+}
+
+// TestAntigravityModel_EffortRidesTheChildAndChangesBetweenTurns proves ask's
+// effort reaches agy as --effort, clamped to the family, and that a new effort
+// on the next message resumes the same conversation in a child started at it.
+func TestAntigravityModel_EffortRidesTheChildAndChangesBetweenTurns(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) { c.result("ok") })
+	m := newAntigravityModel("agy", "gemini-4-carbon", nil)
+	t.Cleanup(func() { _ = m.Close() })
+
+	first := userContent("one")
+	if out := runAgyStep(t, m, agyRequestAt("xhigh", first), false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	c0 := f.child(0)
+	if got := argAfter(c0.args.Argv, "--effort"); got != "high" {
+		t.Fatalf("--effort = %q, want xhigh clamped to carbon's high", got)
+	}
+	c0.nextUser(t)
+
+	req := agyRequestAt("low", first, agyModelText("ok"), userContent("two"))
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if f.started() != 2 || !c0.wasInterrupted() {
+		t.Fatalf("an effort change must replace the child (started %d)", f.started())
+	}
+	c1 := f.child(1)
+	if argAfter(c1.args.Argv, "--effort") != "low" || argAfter(c1.args.Argv, "--conversation") != c0.conv {
+		t.Fatalf("argv = %q, want --effort low resuming %s", c1.args.Argv, c0.conv)
+	}
+	if c1.nextUser(t) != "two" {
+		t.Error("the resumed child must get the new message")
+	}
+
+	req = agyRequestAt("low", first, agyModelText("ok"), userContent("two"), agyModelText("ok"), userContent("three"))
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if f.started() != 2 {
+		t.Fatalf("the same effort must keep the child (started %d)", f.started())
+	}
+
+	pinned := newAntigravityModel("agy", "gemini-4-hydrogen-low", nil)
+	t.Cleanup(func() { _ = pinned.Close() })
+	if out := runAgyStep(t, pinned, agyRequestAt("high", userContent("x")), false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if got := f.child(2).args.Argv; slices.Contains(got, "--effort") {
+		t.Fatalf("a pinned id must not get --effort (agy rejects the pair): %q", got)
+	}
+}
+
 func TestAntigravityModel_StreamsPartialsOnlyWhenAsked(t *testing.T) {
 	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
 		c.text("Hel")
