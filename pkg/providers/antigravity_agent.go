@@ -219,7 +219,7 @@ func agyTranscriptUser(b *strings.Builder, c *genai.Content, save agyImageSaver)
 		}
 		switch {
 		case p.FunctionResponse != nil:
-			out, isErr := ccToolResultText(p.FunctionResponse.Response)
+			out, isErr := cliToolResultText(p.FunctionResponse.Response)
 			if out == "" {
 				out = "(no output)"
 			}

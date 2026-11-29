@@ -920,3 +920,69 @@ func TestAntigravityModel_CloseRefusesHeldCalls(t *testing.T) {
 		t.Fatal("a closed model must refuse new work")
 	}
 }
+
+// TestAntigravityModel_FitsToolResultsToAgy proves what agy receives of a tool
+// result: the closing fields a CLI would otherwise drop, and, past agy's cap,
+// a cut result whose note names a saved file holding all of it.
+func TestAntigravityModel_FitsToolResultsToAgy(t *testing.T) {
+	got := make(chan string, 2)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		for _, path := range []string{"small", "big"} {
+			c.toolStep("mcp_ask_read", "ACTIVE", nil)
+			res, err := c.callTool("read", map[string]any{"path": path})
+			if err != nil {
+				got <- "error: " + err.Error()
+				return
+			}
+			got <- resultText(res)
+		}
+		c.result("done")
+	})
+	_ = f
+	m := newTestAgyModel(t)
+	user := userContent("read both")
+	history := []*genai.Content{user}
+	out := runAgyStep(t, m, agyRequest("s", readTool(), history...), false)
+	if len(out.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out)
+	}
+	small := out.calls[0]
+	history = append(history, agyModelCall(small), agyCallResponse(small, map[string]any{"content": "short body", "next_offset": float64(9), "truncated": true}))
+	out = runAgyStep(t, m, agyRequest("s", readTool(), history...), false)
+	if len(out.calls) != 1 {
+		t.Fatalf("step 2 = %+v", out)
+	}
+	if r := <-got; r != "short body\n\n[next_offset: 9, truncated: true]" {
+		t.Fatalf("a small result = %q; its paging fields must reach agy", r)
+	}
+
+	var b strings.Builder
+	for i := 1; i <= 3000; i++ {
+		fmt.Fprintf(&b, "%6d\tsome source line %d\n", i, i)
+	}
+	big := out.calls[0]
+	history = append(history, agyModelCall(big), agyCallResponse(big, map[string]any{"content": b.String()}))
+	if out := runAgyStep(t, m, agyRequest("s", readTool(), history...), false); out.err != nil || out.text != "done" {
+		t.Fatalf("step 3 = %+v", out)
+	}
+	r := <-got
+	if len(r) > agyMaxResultBytes {
+		t.Fatalf("agy got %d bytes of one result, over its cap", len(r))
+	}
+	saved := regexp.MustCompile(`saved at (\S+): read those lines`).FindStringSubmatch(r)
+	if saved == nil {
+		t.Fatalf("the cut result names no saved file:\n%s", r[len(r)-2500:])
+	}
+	if !strings.HasPrefix(saved[1], filepath.Join(m.dir, "results")+string(filepath.Separator)) {
+		t.Fatalf("the result must be saved under the model's private dir, got %s", saved[1])
+	}
+	data, err := os.ReadFile(saved[1])
+	if err != nil || string(data) != b.String() {
+		t.Fatalf("the saved file must hold the whole result (%d bytes, err %v)", len(data), err)
+	}
+	dir := m.dir
+	_ = m.Close()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("Close must remove saved results with the private dir")
+	}
+}

@@ -55,6 +55,10 @@ func WorkflowCompileConfig(e *Engine, cwd string, tabID int, def workflow.Def, s
 		ToolsBuilder: func(ctx context.Context, step workflow.Step, role workflow.StepRole) ([]tool.Tool, error) {
 			var agentTools []Tool
 			if tf := GetDefaultToolFactory(); tf != nil {
+				var limit int
+				if prov, _, err := stepTarget(e, step); err == nil {
+					limit = providers.ToolOutputLimit(prov)
+				}
 				agentTools = tf(ToolFactoryArgs{
 					Cwd:                cwd,
 					TabID:              tabID,
@@ -64,6 +68,7 @@ func WorkflowCompileConfig(e *Engine, cwd string, tabID int, def workflow.Def, s
 					AttachWebSearch:    true,
 					WorkflowStep:       true,
 					WorkflowFinalStep:  role.IsFinal,
+					OutputLimit:        limit,
 				})
 			}
 			return AsADKTools(agentTools)

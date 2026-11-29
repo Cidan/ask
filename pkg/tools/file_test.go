@@ -2,8 +2,10 @@ package tools
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -359,5 +361,69 @@ func TestEditUniquenessAndCRLF(t *testing.T) {
 	data, _ = os.ReadFile(filepath.Join(env.Cwd, "crlf.txt"))
 	if string(data) != "line1\r\nmodified\r\n" {
 		t.Errorf("CRLF line endings were lost: %q", string(data))
+	}
+}
+
+// TestReadTool_PagesToTheOutputLimit covers a session whose model takes at
+// most OutputLimit bytes of one tool result (Antigravity): read stops before a
+// line would cross it, reports where to continue, and the pages cover the
+// file in order; a read decide makes is not limited.
+func TestReadTool_PagesToTheOutputLimit(t *testing.T) {
+	env := NewToolEnv(t.TempDir(), 1, true, nil, nil)
+	env.OutputLimit = 300
+	var file strings.Builder
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&file, "line %02d of the file\n", i)
+	}
+	writeTestFile(t, env.Cwd, "f.txt", file.String())
+	tool := ReadTool(env)
+
+	var seen []string
+	offset := 1
+	for pages := 0; offset > 0; pages++ {
+		if pages > 20 {
+			t.Fatal("paging never reached the end of the file")
+		}
+		res, err := runTypedTool[ReadResult](t, tool, ReadParams{FilePath: "f.txt", Offset: offset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Content) > env.OutputLimit {
+			t.Fatalf("page at offset %d is %d bytes, over the %d-byte limit", offset, len(res.Content), env.OutputLimit)
+		}
+		for _, l := range strings.Split(strings.TrimRight(res.Content, "\n"), "\n") {
+			_, text, _ := strings.Cut(l, "\t")
+			seen = append(seen, text)
+		}
+		if res.Truncated != (res.NextOffset > 0) {
+			t.Fatalf("truncated=%v with next_offset=%d", res.Truncated, res.NextOffset)
+		}
+		offset = res.NextOffset
+	}
+	if want := strings.Split(strings.TrimRight(file.String(), "\n"), "\n"); !slices.Equal(seen, want) {
+		t.Fatalf("the pages do not cover the file in order:\n%q", seen)
+	}
+
+	writeTestFile(t, env.Cwd, "wide.txt", strings.Repeat("w", 500)+"\nnext\n")
+	if res, err := runTypedTool[ReadResult](t, tool, ReadParams{FilePath: "wide.txt"}); err != nil || res.Lines != 1 || res.NextOffset != 2 {
+		t.Fatalf("a line over the limit must still come back alone: %+v, %v", res, err)
+	}
+
+	batch, err := runTypedTool[ReadResult](t, tool, ReadParams{Files: []ReadFile{{FilePath: "f.txt"}, {FilePath: "wide.txt"}}})
+	if err != nil || !batch.Truncated || !strings.Contains(batch.Content, "300-byte output cap") {
+		t.Fatalf("a batch must stop at the limit and name it: %+v, %v", batch, err)
+	}
+
+	inner, err := RunADKTool(engine.NewInnerCall().Context(testAgentCtx()), tool, map[string]any{"file_path": "f.txt", "description": "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, _ := engine.ToolResultText(inner); strings.Count(text, "\n") != 60 {
+		t.Fatalf("a read decide makes must not be limited, got %d lines", strings.Count(text, "\n"))
+	}
+
+	env.OutputLimit = 0
+	if res, err := runTypedTool[ReadResult](t, tool, ReadParams{FilePath: "f.txt"}); err != nil || res.Lines != 60 || res.Truncated {
+		t.Fatalf("no limit must read the whole file: %+v, %v", res, err)
 	}
 }

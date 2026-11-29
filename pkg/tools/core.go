@@ -26,6 +26,7 @@ func BuildCoreTools(args engine.ToolFactoryArgs, attachWebSearch bool) []Tool {
 		args.InteractionHandler,
 	)
 	env.SupportsImages = args.SupportsImages
+	env.OutputLimit = args.OutputLimit
 	registry := append(ExtensionTools(env), MemoryTools(env.Cwd, env.ApprovalDenied)...)
 	registry = append(registry, WatcherTools(env)...)
 	registryFunc := func() []Tool {
@@ -62,6 +63,7 @@ func BuildSubagentTools(args engine.ToolFactoryArgs, attachWebSearch bool) []Too
 	)
 	env.IsSubagent = true
 	env.SupportsImages = args.SupportsImages
+	env.OutputLimit = args.OutputLimit
 	registryFunc := func() []Tool {
 		return nil
 	}

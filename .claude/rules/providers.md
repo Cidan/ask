@@ -61,6 +61,13 @@ the registry; nothing outside `pkg/providers` may name a provider.
   stopped it, or it failed mid-tool — ends it, so the next message starts a
   turn rather than steering the stopped one. Wrappers (`retryingModel`,
   the usage wrapper) forward all three.
+- `ToolOutputLimiter` marks a provider whose model takes at most a given
+  number of bytes of one tool result (Antigravity).
+  `providers.ToolOutputLimit(p)` reads it into `ToolEnv.OutputLimit` for a
+  tab (`setupAgentSessionTools`), a headless run (`ToolFactoryArgs`), and
+  a headless workflow step (its own provider's). A TUI workflow step runs
+  on the chat session's tools, so it pages to the chat provider's limit;
+  the provider cuts anything still too long on its own side.
 - Pin every implementation: `var _ Provider = Name{}` (and
   `var _ ModelLister = Name{}` when it lists models).
 - `Register` panics on a malformed provider (empty id; a setting key
@@ -206,13 +213,22 @@ implement `ModelLister`.
   `gemini-4-hydrogen-low`, so background calls never inherit `/effort`.
   Limits come from the family's catalog entry, for a pinned id too
   (`antigravityCatalogID`), else by prefix (`antigravityFamilyWindow`).
-  **Tool output cap:** agy keeps about 10 KB of an MCP result (head and
-  tail, per result, not per content block) and writes the whole of it
-  under `brain/<conversation>/.system_generated/steps/`, telling the model
-  so; no setting raises the cap (`--settings` rejects unknown keys, and
-  the MCP server keys are `command args env cwd url serverUrl headers
-  oauth authProviderType disabled enabledTools disabledTools tools
-  timeoutSeconds variables description`). **No
+  **Tool output cap:** agy passes its model about 10,160 bytes of one MCP
+  result's text (after a 78-byte timestamp header of its own) and cuts
+  the middle out of a longer one; no setting raises it (`--settings`
+  rejects unknown keys; the MCP server keys are `command args env cwd url
+  serverUrl headers oauth authProviderType disabled enabledTools
+  disabledTools tools timeoutSeconds variables description`). ask fits
+  results itself: `Antigravity` implements `ToolOutputLimiter`
+  (`AntigravityToolOutputLimit`, 7,000), so the session's `read` pages to
+  that (`ToolEnv.OutputLimit`), and `fitResultLocked` cuts any result past
+  `agyMaxResultBytes` (10,000) at line boundaries — head, then a note
+  naming the cut lines, the saved file under `<private dir>/results/`,
+  and the `offset`/`limit` that reads them, then a 2,000-byte tail. A read
+  with a long rule appended is cut that way too. Results reach both CLIs
+  through `cliToolResultText`: the text, then every other field of the
+  result (`next_offset`, `truncated`, `exit_code`, `raw_path`) on a closing
+  line — the text field alone dropped them. **No
   built-ins:** each child runs a generated custom agent,
   `<private dir>/workspace/.agents/agents/ask/agent.md` (`--agent ask`),
   with `excludeDefaultComponents`, `inheritMcp: false`,

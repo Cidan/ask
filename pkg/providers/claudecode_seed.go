@@ -150,7 +150,7 @@ func ccSeedMessages(contents []*genai.Content) []ccSeedMessage {
 				if !ok {
 					continue
 				}
-				text, isErr := ccToolResultText(p.FunctionResponse.Response)
+				text, isErr := cliToolResultText(p.FunctionResponse.Response)
 				if text == "" {
 					text = "(no output)"
 				}

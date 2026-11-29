@@ -98,6 +98,24 @@ func ReportsCost(id string) bool {
 	return ok && r.ReportsCost()
 }
 
+// ToolOutputLimiter is the optional capability of a provider whose model
+// receives at most a given number of bytes of one tool result — Antigravity's
+// agy cuts the middle out of a longer one. The session's tools page their
+// output to fit (read stops at the limit and reports next_offset), and the
+// provider keeps what still does not fit reachable on its own side.
+type ToolOutputLimiter interface {
+	ToolOutputLimit() int
+}
+
+// ToolOutputLimit returns the most bytes one tool result should carry to p's
+// model, or 0 when p sets no limit.
+func ToolOutputLimit(p Provider) int {
+	if l, ok := p.(ToolOutputLimiter); ok {
+		return max(l.ToolOutputLimit(), 0)
+	}
+	return 0
+}
+
 // HistoryRebaser is the optional capability of a model that holds the
 // conversation outside the request — Claude Code's child process keeps its own
 // transcript and is only ever sent what ADK appended since the last call.

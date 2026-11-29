@@ -188,6 +188,7 @@ func readOne(ctx agent.Context, env *ToolEnv, filePath string, r ReadRange) (Rea
 	if limit <= 0 {
 		limit = MaxReadLines
 	}
+	budget := env.readBudget(ctx)
 
 	var out strings.Builder
 	sc := newLineScanner(f)
@@ -204,12 +205,13 @@ func readOne(ctx agent.Context, env *ToolEnv, filePath string, r ReadRange) (Rea
 			moreLines = true
 			break
 		}
-		fmt.Fprintf(&out, "%6d\t%s\n", lineNo, TruncateLine(sc.Text()))
-		emitted++
-		if out.Len() >= MaxReadBytes {
+		line := fmt.Sprintf("%6d\t%s\n", lineNo, TruncateLine(sc.Text()))
+		if emitted > 0 && out.Len()+len(line) > budget {
 			truncatedBytes = true
 			break
 		}
+		out.WriteString(line)
+		emitted++
 	}
 	if err := sc.Err(); err != nil {
 		return ReadResult{}, fmt.Errorf("read %s: %v", path, err)
@@ -274,13 +276,15 @@ type batchSection struct {
 }
 
 // readSpans reads the spans of one text file, each under its own heading,
-// stopping once budget bytes are written.
-func readSpans(path string, f io.Reader, spans []lineSpan, budget int) ([]batchSection, bool, error) {
+// stopping before a line would take the output past budget bytes (cap is the
+// call's whole cap, which the notes name). At least one line is returned.
+func readSpans(path string, f io.Reader, spans []lineSpan, budget, cap int) ([]batchSection, bool, error) {
 	sc := newLineScanner(f)
 	sections := make([]batchSection, len(spans))
 	bodies := make([]strings.Builder, len(spans))
 	written := 0
 	cut := -1
+	lastEmitted := 0
 	lineNo := 0
 	si := 0
 	for sc.Scan() {
@@ -291,13 +295,15 @@ func readSpans(path string, f io.Reader, spans []lineSpan, budget int) ([]batchS
 		if si == len(spans) || cut >= 0 || lineNo < spans[si].first {
 			continue
 		}
-		before := bodies[si].Len()
-		fmt.Fprintf(&bodies[si], "%6d\t%s\n", lineNo, TruncateLine(sc.Text()))
-		written += bodies[si].Len() - before
-		sections[si].lines++
-		if written >= budget {
-			cut = lineNo
+		line := fmt.Sprintf("%6d\t%s\n", lineNo, TruncateLine(sc.Text()))
+		if written > 0 && written+len(line) > budget {
+			cut = lastEmitted
+			continue
 		}
+		bodies[si].WriteString(line)
+		written += len(line)
+		sections[si].lines++
+		lastEmitted = lineNo
 	}
 	if err := sc.Err(); err != nil {
 		return nil, false, fmt.Errorf("read %s: %v", path, err)
@@ -315,13 +321,13 @@ func readSpans(path string, f io.Reader, spans []lineSpan, budget int) ([]batchS
 			sec.body = fmt.Sprintf("(no lines at offset %d; file has %d lines)\n", s.first, total)
 		case sec.lines == 0:
 			sec.heading = path
-			sec.body = fmt.Sprintf("(not read: this call's %d-byte output cap was reached; read lines %d-%d in another call)\n", MaxReadBytes, s.first, s.last)
+			sec.body = fmt.Sprintf("(not read: this call's %d-byte output cap was reached; read lines %d-%d in another call)\n", cap, s.first, s.last)
 		default:
 			last := s.first + sec.lines - 1
 			sec.heading = fmt.Sprintf("%s lines %d-%d of %d", path, s.first, last, total)
 			sec.body = bodies[i].String()
 			if cut >= 0 && cut == last && last < min(s.last, total) {
-				sec.body += fmt.Sprintf("(cut at the %d-byte output cap; continue at offset %d)\n", MaxReadBytes, last+1)
+				sec.body += fmt.Sprintf("(cut at the %d-byte output cap; continue at offset %d)\n", cap, last+1)
 			}
 		}
 	}
@@ -331,6 +337,7 @@ func readSpans(path string, f io.Reader, spans []lineSpan, budget int) ([]batchS
 func readBatch(ctx agent.Context, env *ToolEnv, files []ReadFile, searches []GrepSearch) (ReadResult, error) {
 	var sections []batchSection
 	var errs []string
+	budget := env.readBudget(ctx)
 	written := 0
 	ok := 0
 	truncated := false
@@ -340,7 +347,7 @@ func readBatch(ctx agent.Context, env *ToolEnv, files []ReadFile, searches []Gre
 	}
 	full := func(heading, what string) {
 		truncated = true
-		sections = append(sections, batchSection{heading: heading, body: fmt.Sprintf("(not read: this call's %d-byte output cap was reached; %s in another call)\n", MaxReadBytes, what)})
+		sections = append(sections, batchSection{heading: heading, body: fmt.Sprintf("(not read: this call's %d-byte output cap was reached; %s in another call)\n", budget, what)})
 	}
 
 	for _, rf := range files {
@@ -352,7 +359,7 @@ func readBatch(ctx agent.Context, env *ToolEnv, files []ReadFile, searches []Gre
 		if !engine.IsDecisionAddress(path) {
 			path = env.AbsPath(path)
 		}
-		if written >= MaxReadBytes {
+		if written >= budget {
 			full(path, "read it")
 			continue
 		}
@@ -371,7 +378,7 @@ func readBatch(ctx agent.Context, env *ToolEnv, files []ReadFile, searches []Gre
 			sections = append(sections, batchSection{heading: path, body: res.Content + "\n"})
 			continue
 		}
-		got, cut, err := readSpans(src.name, src.r, mergeRanges(rf.Ranges), MaxReadBytes-written)
+		got, cut, err := readSpans(src.name, src.r, mergeRanges(rf.Ranges), budget-written, budget)
 		src.r.Close()
 		if err != nil {
 			fail(path, err)
@@ -399,7 +406,7 @@ func readBatch(ctx agent.Context, env *ToolEnv, files []ReadFile, searches []Gre
 		}
 		for _, pat := range patterns {
 			heading := grepLabel(pat, s)
-			if written >= MaxReadBytes {
+			if written >= budget {
 				full(heading, "run this search")
 				continue
 			}

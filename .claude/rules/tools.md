@@ -244,8 +244,11 @@ tool.
   `replace_all`; CRLF files are edited as LF and written back as CRLF.
   Both emit `ToolDiffEvent` (`EmitFileDiff`).
 - `read` rejects image extensions (`ImageExts`), caps at `MaxReadLines`
-  / `MaxReadBytes`; every tool output is cut middle-out at
-  `MaxToolOutput` (`TruncateMiddle`).
+  / `readBudget`: `MaxReadBytes`, or `ToolEnv.OutputLimit` when the
+  session's provider declares a smaller one (Antigravity's 7,000), never
+  for a read decide makes; a call returns at least one line and stops
+  before the line that would cross the budget. Every tool output is cut
+  middle-out at `MaxToolOutput` (`TruncateMiddle`).
 - `todos` replaces the whole list, allows one `in_progress` item, and
   appends a nudge to every ack telling the model when to call again.
   `remind_todos` (`TodoReminderHook`, `pkg/tools/todos.go`) is a request
@@ -290,7 +293,7 @@ as most of all model calls).
   `==> <path> lines a-b of n <==` / `==> grep "<pat>" … <==` heading. A
   file or search that fails reports `error: …` under its heading; only a
   batch where everything failed is a Go error. The whole batch shares
-  one `MaxReadBytes` budget: the range that crosses it says where to
+  one `readBudget`: the range that crosses it says where to
   continue, and what follows is listed as not read. Every text file read
   is recorded in the tracker.
 - `grep`: `GrepParams` embeds `GrepSearch` (`pattern`, `patterns`,

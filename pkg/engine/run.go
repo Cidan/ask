@@ -136,6 +136,9 @@ type ToolFactoryArgs struct {
 	// gates feeding tool-rendered images back to the model. Nil is treated
 	// as capable.
 	SupportsImages func() bool
+	// OutputLimit is the most bytes one tool result should carry to the
+	// model (providers.ToolOutputLimit); 0 leaves the tools' own caps.
+	OutputLimit int
 	// WorkflowStep attaches the workflow-step tools (save_artifact,
 	// load_artifacts) so a step can pass data to a later one.
 	WorkflowStep bool
@@ -324,6 +327,7 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
 			InteractionHandler: opts.InteractionHandler,
 			AttachWebSearch:    true,
 			SupportsImages:     func() bool { return prov.SupportsImages(modelID) },
+			OutputLimit:        providers.ToolOutputLimit(prov),
 		})
 	}
 

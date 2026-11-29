@@ -3,14 +3,18 @@ package providers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Cidan/ask/pkg/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -480,5 +484,93 @@ func TestAgyMCP_HoldsACallUntilAnswered(t *testing.T) {
 	s.refuseQueued("interrupted")
 	if r := <-done; r.err != nil || !r.res.IsError {
 		t.Fatalf("refused call = %+v, %v; want an error result", r.res, r.err)
+	}
+}
+
+// TestCLIToolResultText covers what a CLI child's model reads of a tool
+// result: the text, then the fields Vertex and OpenRouter would also hand the
+// model, which the text field alone drops.
+func TestCLIToolResultText(t *testing.T) {
+	cases := []struct {
+		name  string
+		resp  map[string]any
+		want  string
+		isErr bool
+	}{
+		{"read paging", map[string]any{"content": "body", "lines": float64(3), "next_offset": float64(4), "truncated": true}, "body\n\n[lines: 3, next_offset: 4, truncated: true]", false},
+		{"bash", map[string]any{"output": "x", "exit_code": float64(1), "raw_path": "/tmp/r"}, "x\n\n[exit_code: 1, raw_path: /tmp/r]", false},
+		{"text only", map[string]any{"content": "c"}, "c", false},
+		{"error with text", map[string]any{"error": "boom", "content": "c"}, "boom\nc", true},
+		{"error only", map[string]any{"error": "boom"}, "boom", true},
+		{"structured field", map[string]any{"summary": "s", "todos": []any{map[string]any{"a": float64(1)}}}, "s\n\n[todos: [{\"a\":1}]]", false},
+		{"no text field", map[string]any{"count": float64(2)}, `{"count":2}`, false},
+	}
+	for _, c := range cases {
+		got, isErr := cliToolResultText(c.resp)
+		if got != c.want || isErr != c.isErr {
+			t.Errorf("%s: cliToolResultText = %q, %v; want %q, %v", c.name, got, isErr, c.want, c.isErr)
+		}
+	}
+}
+
+func TestAntigravity_ToolOutputLimit(t *testing.T) {
+	if got := ToolOutputLimit(Antigravity{}); got != AntigravityToolOutputLimit {
+		t.Fatalf("ToolOutputLimit(Antigravity) = %d", got)
+	}
+	if ToolOutputLimit(Vertex{}) != 0 || ToolOutputLimit(OpenRouter{}) != 0 || ToolOutputLimit(ClaudeCode{}) != 0 {
+		t.Fatal("only a provider that declares a limit has one")
+	}
+	if AntigravityToolOutputLimit+1_000 > agyMaxResultBytes {
+		t.Fatal("a read page must leave room under the result cap for its closing fields and appended rules")
+	}
+}
+
+// TestAgyCutResult covers the cut itself: whole lines of head and tail
+// around a note that names exactly the lines left out and where to read them.
+func TestAgyCutResult(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 2000; i++ {
+		fmt.Fprintf(&b, "line %04d of a long tool result\n", i)
+	}
+	full := b.String()
+	out := agyCutResult(full, "/x/results/1-read.txt")
+	if len(out) > agyMaxResultBytes {
+		t.Fatalf("cut result is %d bytes, over %d", len(out), agyMaxResultBytes)
+	}
+	m := regexp.MustCompile(`\[… lines (\d+)-(\d+) of 2000 .* saved at /x/results/1-read\.txt: read those lines with the read tool \(offset (\d+), limit (\d+)\) …\]`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no note naming the cut lines:\n%s", out[len(out)/2-300:len(out)/2+300])
+	}
+	first, _ := strconv.Atoi(m[1])
+	last, _ := strconv.Atoi(m[2])
+	offset, _ := strconv.Atoi(m[3])
+	limit, _ := strconv.Atoi(m[4])
+	if offset != first || limit != last-first+1 {
+		t.Fatalf("the read the note asks for (offset %d, limit %d) is not the cut lines %d-%d", offset, limit, first, last)
+	}
+	var kept []int
+	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		var n int
+		if _, err := fmt.Sscanf(l, "line %d of", &n); err == nil {
+			kept = append(kept, n)
+		}
+	}
+	for i, n := range kept {
+		want := i + 1
+		if i >= first-1 {
+			want = i + 1 + (last - first + 1)
+		}
+		if n != want {
+			t.Fatalf("kept line %d is %d, want %d: the head and tail must be whole and the note exact", i, n, want)
+		}
+	}
+	if kept[len(kept)-1] != 2000 || kept[0] != 1 {
+		t.Fatal("the cut must keep the first and the last line")
+	}
+
+	wide := strings.Repeat("é", 20_000)
+	out = agyCutResult(wide, "")
+	if len(out) > agyMaxResultBytes || !utf8.ValidString(out) || !strings.Contains(out, "it could not be saved") {
+		t.Fatalf("a single long line must be cut at rune boundaries (%d bytes, valid %v)", len(out), utf8.ValidString(out))
 	}
 }

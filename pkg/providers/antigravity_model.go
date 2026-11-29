@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -76,6 +77,8 @@ type antigravityModel struct {
 	// one the running child started with.
 	effort      string
 	childEffort string
+	// results numbers the oversized tool results saved under dir.
+	results int
 	// consumed marks the last request content the child has been sent.
 	consumed ccMark
 	// pending maps a yielded FunctionCall id to the call agy is blocked on.
@@ -238,7 +241,7 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 				if _, ok := m.pending[id]; !ok {
 					continue
 				}
-				text, isErr := ccToolResultText(p.FunctionResponse.Response)
+				text, isErr := cliToolResultText(p.FunctionResponse.Response)
 				results[id] = agyCallResult{text: text, isErr: isErr}
 				answers = append(answers, id)
 			}
@@ -281,7 +284,9 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 	}
 
 	for _, id := range answers {
-		m.pending[id].reply <- results[id]
+		r := results[id]
+		r.text = m.fitResultLocked(m.pending[id].name, r.text)
+		m.pending[id].reply <- r
 		delete(m.pending, id)
 	}
 	if strings.TrimSpace(text) != "" {
@@ -742,3 +747,109 @@ var (
 	_ HistoryRebaser = (*antigravityModel)(nil)
 	_ TurnCloser     = (*antigravityModel)(nil)
 )
+
+// agy passes at most about 10,160 bytes of one tool result's text to its
+// model, after a timestamp header of its own, and cuts the middle out of a
+// longer one into a file the session cannot page. ask cuts first: a result
+// past agyMaxResultBytes keeps its first and last lines, and the lines
+// between are named, with the file holding the whole result, so the model
+// reads exactly those with the read tool.
+const (
+	agyMaxResultBytes  = 10_000
+	agyResultTailBytes = 2_000
+	agyResultNoteBytes = 500
+)
+
+// AntigravityToolOutputLimit is the read tool's page for a model on
+// Antigravity: it leaves room under agyMaxResultBytes for the result's
+// closing fields and the rules and instructions a read appends.
+const AntigravityToolOutputLimit = 7_000
+
+func (Antigravity) ToolOutputLimit() int { return AntigravityToolOutputLimit }
+
+// fitResultLocked returns text as agy may pass it whole: text itself when it
+// fits, else its head and tail around a note naming the cut lines and the
+// file under the private directory that holds all of them.
+func (m *antigravityModel) fitResultLocked(tool, text string) string {
+	if len(text) <= agyMaxResultBytes {
+		return text
+	}
+	path := ""
+	if m.dir != "" {
+		dir := filepath.Join(m.dir, "results")
+		m.results++
+		p := filepath.Join(dir, fmt.Sprintf("%d-%s.txt", m.results, agyFileName(tool)))
+		if err := os.MkdirAll(dir, 0o700); err == nil && os.WriteFile(p, []byte(text), 0o600) == nil {
+			path = p
+		}
+	}
+	return agyCutResult(text, path)
+}
+
+// agyCutResult keeps text's head and tail, at line boundaries, around a note
+// naming the lines cut and where the whole of text is saved.
+func agyCutResult(text, path string) string {
+	headEnd := agyCutBefore(text, agyMaxResultBytes-agyResultTailBytes-agyResultNoteBytes)
+	tailStart := len(text) - agyResultTailBytes
+	if i := strings.IndexByte(text[tailStart:], '\n'); i >= 0 && tailStart+i+1 < len(text) {
+		tailStart += i + 1
+	} else {
+		for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+			tailStart++
+		}
+	}
+	tailStart = max(tailStart, headEnd)
+	first := strings.Count(text[:headEnd], "\n") + 1
+	last := strings.Count(text[:tailStart], "\n")
+	if tailStart > 0 && text[tailStart-1] != '\n' {
+		last++
+	}
+	last = max(last, first)
+	total := strings.Count(text, "\n")
+	if !strings.HasSuffix(text, "\n") {
+		total++
+	}
+	where := "it could not be saved"
+	if path != "" {
+		where = fmt.Sprintf("the whole result is saved at %s: read those lines with the read tool (offset %d, limit %d)", path, first, last-first+1)
+	}
+	head := text[:headEnd]
+	if head != "" && !strings.HasSuffix(head, "\n") {
+		head += "\n"
+	}
+	note := fmt.Sprintf("[… lines %d-%d of %d (%d of %d bytes) cut to fit the %d-byte limit on one tool result; %s …]\n",
+		first, last, total, tailStart-headEnd, len(text), agyMaxResultBytes, where)
+	return head + note + text[tailStart:]
+}
+
+// agyCutBefore is the end of text's longest prefix of whole lines within
+// limit bytes, or of its longest whole-rune prefix when the first line alone
+// is longer.
+func agyCutBefore(text string, limit int) int {
+	if len(text) <= limit {
+		return len(text)
+	}
+	if i := strings.LastIndexByte(text[:limit], '\n'); i >= 0 {
+		return i + 1
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return limit
+}
+
+// agyFileName is tool as a file-name fragment.
+func agyFileName(tool string) string {
+	b := []byte(tool)
+	for i, c := range b {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			b[i] = '_'
+		}
+	}
+	if len(b) == 0 {
+		return "result"
+	}
+	return string(b)
+}
+
+var _ ToolOutputLimiter = Antigravity{}
