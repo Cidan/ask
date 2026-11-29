@@ -226,13 +226,28 @@ func (m model) workflowTabHandleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// If workflow is running, let Enter fall through to updateInput so the
 		// user can submit mid-turn queue messages.
 	}
-	switch msg.Code {
-	case tea.KeyUp, tea.KeyDown, tea.KeyPgUp, tea.KeyPgDown,
-		tea.KeyHome, tea.KeyEnd, 'k', 'j', 'g', 'G':
-		var cmd tea.Cmd
-		m.chat, cmd = m.chat.Update(msg)
-		m.lastContentFP = ""
-		return m, cmd
+	if msg.Mod == 0 {
+		scrolled := true
+		switch msg.Code {
+		case tea.KeyUp:
+			m.chat.ScrollUp(1)
+		case tea.KeyDown:
+			m.chat.ScrollDown(1)
+		case tea.KeyPgUp:
+			m.chat.ScrollUp(m.chat.Height() / 2)
+		case tea.KeyPgDown:
+			m.chat.ScrollDown(m.chat.Height() / 2)
+		case tea.KeyHome:
+			m.chat.GotoTop()
+		case tea.KeyEnd:
+			m.chat.GotoBottom()
+		default:
+			scrolled = false
+		}
+		if scrolled {
+			m.lastContentFP = ""
+			return m, nil
+		}
 	}
 
 	// Forward everything else to updateInput so users can type into the input box

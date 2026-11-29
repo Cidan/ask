@@ -60,12 +60,58 @@ func TestApp_OpenPromptTabSendsTheFirstTurn(t *testing.T) {
 	}
 }
 
+// A draft openPromptTabMsg opens the same new active tab but leaves the
+// prompt in its composer, unsent, with typing continuing after it.
+func TestApp_OpenPromptTabDraftFillsTheComposer(t *testing.T) {
+	isolateHome(t)
+	t.Chdir(t.TempDir())
+	withRegisteredProviders(t, newFakeProvider())
+	a := testAppWithTwoTabs(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newA, _ := a.Update(openPromptTabMsg{cwd: dir, prompt: "triage ENG-42\n\n", draft: true})
+	a2 := newA.(app)
+
+	if len(a2.tabs) != 3 || a2.active != 2 || a2.tabs[2].id != 3 {
+		t.Fatalf("tabs=%d active=%d: want a third tab, id 3, made active", len(a2.tabs), a2.active)
+	}
+	tab := a2.tabs[2]
+	if got, _ := filepath.EvalSymlinks(tab.cwd); got != dir {
+		t.Errorf("new tab cwd=%q want %q", tab.cwd, dir)
+	}
+	for _, it := range tab.transcript {
+		if it.kind == trUser {
+			t.Errorf("a draft must not be sent: transcript=%+v", tab.transcript)
+		}
+	}
+	if len(tab.inputHistory) != 0 {
+		t.Errorf("an unsent draft must not enter the prompt history: %q", tab.inputHistory)
+	}
+
+	newA, _ = a2.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	if got := newA.(app).tabs[2].input.Value(); got != "triage ENG-42\n\nx" {
+		t.Errorf("composer=%q: want the draft with typing appended at its end", got)
+	}
+}
+
 func TestSubmitPromptMsg_IgnoresOtherTabs(t *testing.T) {
 	m := newTestModel(t, newFakeProvider())
 	before := len(m.transcript)
 	m, cmd := runUpdate(t, m, submitPromptMsg{tabID: m.id + 1, text: "not mine"})
 	if cmd != nil || len(m.transcript) != before {
 		t.Errorf("a prompt for another tab must be ignored: cmd=%v transcript=%+v", cmd != nil, m.transcript)
+	}
+}
+
+func TestDraftPromptMsg_IgnoresOtherTabs(t *testing.T) {
+	m := newTestModel(t, newFakeProvider())
+	m.input.SetValue("mine")
+	m, _ = runUpdate(t, m, draftPromptMsg{tabID: m.id + 1, text: "not mine"})
+	if got := m.input.Value(); got != "mine" {
+		t.Errorf("a draft for another tab must leave the composer alone: %q", got)
 	}
 }
 

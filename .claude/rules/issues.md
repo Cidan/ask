@@ -61,7 +61,11 @@ their `issuesState` (`m.issues` / `m.prs`, seeded by
   screen only (`triageIssueInNewTab`) emits `openPromptTabMsg`: the
   app opens a tab in this tab's cwd (`openPromptTab`, as Ctrl+T would)
   and sends `issueTriagePrompt(ref)` as its first turn through
-  `submitPromptMsg` (the composer's Enter path); `issueTrackerName`
+  `submitPromptMsg` (the composer's Enter path); Shift+T (`Code 't'`,
+  `Mod == ModShift` — the decoder never delivers `Code 'T'`) sets
+  `openPromptTabMsg.draft`, and the app sends the prompt plus a blank
+  line as `draftPromptMsg` instead, which fills the new tab's composer
+  unsent for the user's notes; `issueTrackerName`
   maps provider ids to the tracker's name and new backends extend it.
   `m` on the PRs
   screen starts `startPRMergeFlow` (`IssueMerger.Mergeable` pre-flight
@@ -69,7 +73,9 @@ their `issuesState` (`m.issues` / `m.prs`, seeded by
   the PRs screen) runs `reloadCurrentQuery`, double Ctrl+C closes the
   tab. A screen's own key (Ctrl+I on issues, Ctrl+R on PRs) goes back
   to ask exactly like Ctrl+O (`discardIssueScreenState`).
-- Kanban nav: ↑/↓/j/k rows, ←/→/h/l and Tab columns, PgUp/PgDn, g/G.
+- Kanban nav: ↑/↓/j/k rows, ←/→/h/l and Tab columns, PgUp/PgDn, g/G
+  (G is `Code 'g'` + `ModShift`, the one modified key `updateKey`
+  accepts; tests send `shiftG`, never `Code 'G'`).
   Scrolling near the end of a column fetches the next chunk
   (`maybeFetchNextPage`, `fetching` guards a double fire).
 

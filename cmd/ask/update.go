@@ -1146,6 +1146,14 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		m.recordInputHistory(msg.text)
 		return m.sendToProvider(msg.text)
 
+	case draftPromptMsg:
+		if msg.tabID != m.id {
+			return m, nil
+		}
+		m.input.SetValue(msg.text)
+		m.input.CursorEnd()
+		return m, nil
+
 	case tabTitleMsg:
 		if msg.tabID != m.id {
 			return m, nil
@@ -1354,12 +1362,6 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		if m.mode != modeInput {
 			return m, nil
 		}
-		// Workflow tabs replace the composer with a status banner; a
-		// forwarded paste would land in a hidden textarea with no way
-		// to submit. Mirrors workflowTabHandleKey absorbing typed keys.
-		if m.workflowRun != nil {
-			return m, nil
-		}
 		// Inline confirms overlay the input area and intercept typed
 		// keys so they don't bleed into the textarea — paste must
 		// follow the same rule or it becomes a side-channel write.
@@ -1476,14 +1478,11 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		case modeMCPAuth:
 			return m.updateMCPAuth(msg)
 		}
-		// Workflow tabs are read-only: the input area is replaced
-		// with a status banner and the user has no way to type a
-		// turn into the chain. We allow only Ctrl+D (close tab),
-		// Ctrl+C (cancel — drops the proc, marks failed, stays open
-		// for the user to read), and viewport scroll keys so the
-		// user can read the streaming output. Screen-switching is
-		// blocked too — leaving a half-finished workflow behind on
-		// another screen would be confusing.
+		// Workflow tabs take close, the task-list toggle, Enter on a
+		// finished run, and the scroll keys; everything else reaches
+		// the composer so typed text steers the running step.
+		// Screen-switching is blocked — leaving a half-finished
+		// workflow behind on another screen would be confusing.
 		if m.workflowRun != nil {
 			return m.workflowTabHandleKey(msg)
 		}

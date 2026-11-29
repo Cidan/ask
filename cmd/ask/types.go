@@ -386,15 +386,25 @@ type focusTabMsg struct {
 }
 
 // openPromptTabMsg asks the app layer to open a new tab in cwd and send
-// prompt as that tab's first turn (the issue screen's `t` triage).
+// prompt as that tab's first turn (the issue screen's `t` triage). With
+// draft set, prompt is typed into the new tab's composer unsent instead
+// (`T`, triage with the user's notes).
 type openPromptTabMsg struct {
 	cwd    string
 	prompt string
+	draft  bool
 }
 
 // submitPromptMsg sends text as a user turn in the addressed tab, as if
 // it had been typed into the composer and submitted.
 type submitPromptMsg struct {
+	tabID int
+	text  string
+}
+
+// draftPromptMsg replaces the addressed tab's composer text with text,
+// cursor at the end, without sending it.
+type draftPromptMsg struct {
 	tabID int
 	text  string
 }

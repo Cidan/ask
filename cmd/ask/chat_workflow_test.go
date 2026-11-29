@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -440,6 +441,60 @@ func TestWorkflowRun_RendersChatPromptNotBanner(t *testing.T) {
 	}
 	if strings.Contains(body, "to close") {
 		t.Errorf("viewAskBody should not render banner close clause, got %q", body)
+	}
+}
+
+// A workflow tab's composer steers the running step, so printable keys
+// (j, k, g and Shift+G included) and a paste reach it, while Up/Down,
+// PgUp/PgDn, Home and End scroll the chat and leave the composer alone.
+func TestWorkflowTab_TypingReachesComposerAndScrollKeysScroll(t *testing.T) {
+	m := newChatViewTestModel(t, 80, 10)
+	for i := 0; i < 50; i++ {
+		m.appendHistory("entry " + strconv.Itoa(i))
+	}
+	(&m).layout()
+	m.chat.GotoBottom()
+	m.workflowRun = &workflowRunState{Workflow: workflowDef{Name: "wf", Steps: []workflowStep{{Name: "s"}}}}
+
+	for _, k := range []tea.KeyPressMsg{{Code: 'j', Text: "j"}, {Code: 'k', Text: "k"}, {Code: 'g', Text: "g"}, shiftG} {
+		m, _ = runUpdate(t, m, k)
+	}
+	m, _ = runUpdate(t, m, tea.PasteMsg{Content: " pasted"})
+	const typed = "jkgG pasted"
+	if got := m.input.Value(); got != typed {
+		t.Fatalf("composer=%q want %q", got, typed)
+	}
+
+	bottom := m.chat.YOffset()
+	if bottom == 0 {
+		t.Fatal("setup: the chat must be taller than its viewport")
+	}
+	m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if got := m.chat.YOffset(); got != bottom-1 {
+		t.Errorf("Up: yOffset=%d want %d", got, bottom-1)
+	}
+	m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyHome})
+	if !m.chat.AtTop() {
+		t.Errorf("Home: yOffset=%d want 0", m.chat.YOffset())
+	}
+	m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyPgDown})
+	if got, want := m.chat.YOffset(), m.chat.Height()/2; got != want {
+		t.Errorf("PgDn: yOffset=%d want %d", got, want)
+	}
+	m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
+	if got, want := m.chat.YOffset(), m.chat.Height()/2+1; got != want {
+		t.Errorf("Down: yOffset=%d want %d", got, want)
+	}
+	m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyPgUp})
+	if got := m.chat.YOffset(); got != 1 {
+		t.Errorf("PgUp: yOffset=%d want 1", got)
+	}
+	m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyEnd})
+	if !m.chat.AtBottom() {
+		t.Errorf("End: yOffset=%d want the bottom %d", m.chat.YOffset(), m.chat.MaxYOffset())
+	}
+	if got := m.input.Value(); got != typed {
+		t.Errorf("scroll keys edited the composer: %q", got)
 	}
 }
 
