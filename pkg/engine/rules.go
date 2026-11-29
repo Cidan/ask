@@ -281,12 +281,7 @@ func (ct *ContextAwareTool) Declaration() *genai.FunctionDeclaration {
 }
 
 func (ct *ContextAwareTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
-	if rp, ok := ct.Inner.(interface {
-		ProcessRequest(ctx agent.Context, req *model.LLMRequest) error
-	}); ok {
-		return rp.ProcessRequest(ctx, req)
-	}
-	return nil
+	return DispatchThrough(ctx, req, ct, ct.Inner)
 }
 
 func WrapContextAwareTools(tools []Tool, cwd string, rules []Rule) []Tool {

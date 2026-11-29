@@ -244,8 +244,11 @@ tool.
   `replace_all`; CRLF files are edited as LF and written back as CRLF.
   Both emit `ToolDiffEvent` (`EmitFileDiff`).
 - `read` rejects image extensions (`ImageExts`), caps at `MaxReadLines`
-  / `MaxReadBytes`; every tool output is cut middle-out at
-  `MaxToolOutput` (`TruncateMiddle`).
+  / `readBudget`: `MaxReadBytes`, or `ToolEnv.OutputLimit` when the
+  session's provider declares a smaller one (Antigravity's 7,000), never
+  for a read decide makes; a call returns at least one line and stops
+  before the line that would cross the budget. Every tool output is cut
+  middle-out at `MaxToolOutput` (`TruncateMiddle`).
 - `todos` replaces the whole list, allows one `in_progress` item, and
   appends a nudge to every ack telling the model when to call again.
   `remind_todos` (`TodoReminderHook`, `pkg/tools/todos.go`) is a request
@@ -290,7 +293,7 @@ as most of all model calls).
   `==> <path> lines a-b of n <==` / `==> grep "<pat>" … <==` heading. A
   file or search that fails reports `error: …` under its heading; only a
   batch where everything failed is a Go error. The whole batch shares
-  one `MaxReadBytes` budget: the range that crosses it says where to
+  one `readBudget`: the range that crosses it says where to
   continue, and what follows is listed as not read. Every text file read
   is recorded in the tracker.
 - `grep`: `GrepParams` embeds `GrepSearch` (`pattern`, `patterns`,
@@ -423,8 +426,10 @@ as most of all model calls).
   key. New long-tail commands are a new `Rule` in `rules.go`; complex
   aggregation is a new `Filter` in its own file, registered ahead of the
   rules.
-- **Raw-output recovery** (`pkg/tools/spill.go`): when filtering is lossy
-  and the raw exceeds `SpillThreshold` (30 KB) it spills to
+- **Raw-output recovery** (`pkg/tools/spill.go`): when the visible output
+  leaves out a line the raw had (`droppedLines`: a line cut, summarized,
+  or collapsed into a repeat count; escape codes, trailing whitespace, and
+  blank lines do not count), at any size, the raw spills to
   `$TMPDIR/ask-spill/` (`SpillRaw`; `ASK_SPILL_DIR` overrides for tests;
   pruned after 7 days). `BashResult`/`JobOutputResult` carry
   `raw_path`/`raw_lines` (`MaybeSpill` / `spillIfLossy`), and the read
@@ -571,7 +576,9 @@ named definition pins one.
 
 ## MCP client (`pkg/tools/mcp*.go`)
 
-ask is an MCP client only (go-sdk v1.7.0). `MCPManager` owns one
+ask is an MCP client of the user's servers (go-sdk v1.7.0); the only MCP
+it serves is its own tools to a provider's CLI child (the Antigravity
+loopback server, `.claude/rules/providers.md`). `MCPManager` owns one
 `mcpServerConn` (one session) per server; transports are stdio (`CommandTransport`),
 `sse`, and streamable `http` (default), chosen by `EffectiveType`.
 
@@ -652,7 +659,9 @@ inferred topic to the session. The contract tests skip it by name. The
 registry set is `tools.MemoryTools`: `memory_index` (approval-gated),
 `memory_reinforce`, `memory_demote`, `memory_forget` (approval-gated).
 `WrapFileToolsWithMemory` decorates `read` / `edit` / `write` so a result
-carries a silent recall for the touched path. All of it is a no-op when
+carries a silent recall for the touched path; like every decorator, its
+`ProcessRequest` is `engine.DispatchThrough`, or ADK runs the inner tool
+and the recall never happens (`pkg/engine/CLAUDE.md`, Rules). All of it is a no-op when
 `memory.IsOpen()` is false. Detail in `pkg/memory/CLAUDE.md`.
 
 ## Runtime notes (`cmd/ask/agent_run.go`)

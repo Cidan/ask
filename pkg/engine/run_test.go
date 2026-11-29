@@ -1039,3 +1039,53 @@ func TestEngine_RunWorkflow_StepsCarryProjectContext(t *testing.T) {
 		}
 	}
 }
+
+// TestEngineRun_ToolsGetTheProvidersOutputLimit proves a headless run and a
+// workflow step build their tools with the output limit of the provider
+// whose model reads the results.
+func TestEngineRun_ToolsGetTheProvidersOutputLimit(t *testing.T) {
+	isolateTestHome(t)
+	cwd := t.TempDir()
+	var got []ToolFactoryArgs
+	prevFactory := GetDefaultToolFactory()
+	RegisterToolFactory(func(args ToolFactoryArgs) []Tool {
+		got = append(got, args)
+		return nil
+	})
+	t.Cleanup(func() { RegisterToolFactory(prevFactory) })
+	origBuilder := ModelBuilder
+	ModelBuilder = func(ctx context.Context, p providers.Provider, cfg config.Config, modelID string) (model.LLM, error) {
+		return &mockLLM{name: modelID, generateFunc: func(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+			return mockLLMSequence(textResponse("ok"))
+		}}, nil
+	}
+	t.Cleanup(func() { ModelBuilder = origBuilder })
+
+	for _, c := range []struct {
+		provider string
+		want     int
+	}{{"antigravity", providers.AntigravityToolOutputLimit}, {"vertex", 0}} {
+		got = nil
+		if _, err := Run(context.Background(), RunOptions{Prompt: "hi", Cwd: cwd, Provider: c.provider}); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].OutputLimit != c.want {
+			t.Fatalf("%s: tool factory args %+v, want OutputLimit %d", c.provider, got, c.want)
+		}
+	}
+
+	eng := New(Options{Config: config.Config{Provider: "vertex"}})
+	cfg := WorkflowCompileConfig(eng, cwd, 1, workflow.Def{Name: "wf"}, workflow.NewTextSource(1, "src"))
+	for _, c := range []struct {
+		step workflow.Step
+		want int
+	}{{workflow.Step{Name: "a", Provider: "antigravity"}, providers.AntigravityToolOutputLimit}, {workflow.Step{Name: "v"}, 0}} {
+		got = nil
+		if _, err := cfg.ToolsBuilder(context.Background(), c.step, workflow.StepRole{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].OutputLimit != c.want {
+			t.Fatalf("step on %q: tool factory args %+v, want OutputLimit %d", c.step.Provider, got, c.want)
+		}
+	}
+}

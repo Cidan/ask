@@ -1,0 +1,1020 @@
+package providers
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
+)
+
+// fakeAgy stands in for the agy binary: AntigravityStart returns a
+// fakeAgyChild that speaks stream-json over pipes and, like the real CLI,
+// reaches ask's tools as an MCP client of the URL and token the agent file
+// names. onUser runs one turn per user message, in order.
+type fakeAgy struct {
+	t      *testing.T
+	onUser func(c *fakeAgyChild, text string)
+	// signIn makes every child behave as agy does without a login: print the
+	// sign-in banner and wait.
+	signIn bool
+
+	mu       sync.Mutex
+	children []*fakeAgyChild
+	deleted  []string
+	convSeq  int
+}
+
+func useFakeAgy(t *testing.T, onUser func(c *fakeAgyChild, text string)) *fakeAgy {
+	t.Helper()
+	t.Setenv("TMPDIR", t.TempDir())
+	f := &fakeAgy{t: t, onUser: onUser}
+	prevStart, prevDelete := AntigravityStart, AntigravityDeleteConversation
+	prevGrace, prevSettle := agyInterruptGrace, agyCallSettle
+	AntigravityStart = f.start
+	AntigravityDeleteConversation = func(_ string, id string) {
+		f.mu.Lock()
+		f.deleted = append(f.deleted, id)
+		f.mu.Unlock()
+	}
+	agyInterruptGrace = 2 * time.Second
+	t.Cleanup(func() {
+		AntigravityStart, AntigravityDeleteConversation = prevStart, prevDelete
+		agyInterruptGrace, agyCallSettle = prevGrace, prevSettle
+		f.mu.Lock()
+		kids := slices.Clone(f.children)
+		f.mu.Unlock()
+		for _, c := range kids {
+			_ = c.Stop()
+		}
+	})
+	return f
+}
+
+func (f *fakeAgy) start(args AntigravityStartArgs) (AntigravityProcess, error) {
+	agent, err := os.ReadFile(filepath.Join(args.Dir, ".agents", "agents", "ask", "agent.md"))
+	if err != nil {
+		return nil, fmt.Errorf("fake agy: no agent: %w", err)
+	}
+	f.mu.Lock()
+	conv := argAfter(args.Argv, "--conversation")
+	if conv == "" {
+		f.convSeq++
+		conv = fmt.Sprintf("00000000-0000-4000-8000-%012d", f.convSeq)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &fakeAgyChild{f: f, args: args, conv: conv, agent: string(agent), ctx: ctx, cancel: cancel, users: make(chan string, 16)}
+	c.stdinR, c.stdinW = io.Pipe()
+	c.outR, c.outW = io.Pipe()
+	c.errR, c.errW = io.Pipe()
+	f.children = append(f.children, c)
+	f.mu.Unlock()
+	go c.run()
+	return c, nil
+}
+
+func (f *fakeAgy) child(i int) *fakeAgyChild {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i >= len(f.children) {
+		f.t.Fatalf("only %d children started, want #%d", len(f.children), i)
+	}
+	return f.children[i]
+}
+
+func (f *fakeAgy) started() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.children)
+}
+
+func (f *fakeAgy) deletedIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.deleted)
+}
+
+func argAfter(argv []string, flag string) string {
+	if i := slices.Index(argv, flag); i >= 0 && i+1 < len(argv) {
+		return argv[i+1]
+	}
+	return ""
+}
+
+type fakeAgyChild struct {
+	f      *fakeAgy
+	args   AntigravityStartArgs
+	conv   string
+	agent  string
+	ctx    context.Context
+	cancel context.CancelFunc
+	users  chan string
+
+	stdinR *io.PipeReader
+	stdinW *io.PipeWriter
+	outR   *io.PipeReader
+	outW   *io.PipeWriter
+	errR   *io.PipeReader
+	errW   *io.PipeWriter
+
+	mu          sync.Mutex
+	interrupted bool
+	stopped     bool
+	session     *mcp.ClientSession
+}
+
+func (c *fakeAgyChild) Stdin() io.WriteCloser { return c.stdinW }
+func (c *fakeAgyChild) Stdout() io.Reader     { return c.outR }
+func (c *fakeAgyChild) Stderr() io.Reader     { return c.errR }
+
+// Interrupt behaves as agy does on SIGINT: the in-flight MCP call is
+// cancelled, an interrupted result is written, and the process exits.
+func (c *fakeAgyChild) Interrupt() error {
+	c.mu.Lock()
+	c.interrupted = true
+	c.mu.Unlock()
+	c.cancel()
+	c.emit(map[string]any{"event": "result", "result": map[string]any{
+		"conversation_id": c.conv, "status": "ERROR", "error": "interrupted", "finished_reason": "interrupted",
+	}})
+	c.exit()
+	return nil
+}
+
+func (c *fakeAgyChild) Stop() error {
+	c.mu.Lock()
+	c.stopped = true
+	c.mu.Unlock()
+	c.cancel()
+	c.exit()
+	return nil
+}
+
+func (c *fakeAgyChild) exit() {
+	_ = c.stdinR.Close()
+	_ = c.outW.Close()
+	_ = c.errW.Close()
+	c.mu.Lock()
+	if s := c.session; s != nil {
+		go func() { _ = s.Close() }()
+	}
+	c.mu.Unlock()
+}
+
+func (c *fakeAgyChild) wasInterrupted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.interrupted
+}
+
+func (c *fakeAgyChild) wasStopped() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stopped
+}
+
+func (c *fakeAgyChild) run() {
+	if c.f.signIn {
+		fmt.Fprintln(c.errW, "Authentication required. Please visit the URL to log in:")
+		<-c.ctx.Done()
+		return
+	}
+	c.emit(map[string]any{"event": "init", "conversation_id": c.conv, "init": map[string]any{"agent": "ask", "model": argAfter(c.args.Argv, "--model")}})
+	sc := bufio.NewScanner(c.stdinR)
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		var ev agUserEvent
+		if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "user" {
+			continue
+		}
+		c.users <- ev.Message.Content
+		if c.f.onUser != nil {
+			c.f.onUser(c, ev.Message.Content)
+		}
+	}
+}
+
+func (c *fakeAgyChild) emit(v any) {
+	b, _ := json.Marshal(v)
+	_, _ = c.outW.Write(append(b, '\n'))
+}
+
+func (c *fakeAgyChild) step(su map[string]any) {
+	su["conversation_id"] = c.conv
+	c.emit(map[string]any{"event": "step_update", "step_update": su})
+}
+
+func (c *fakeAgyChild) text(delta string) {
+	c.step(map[string]any{"step_type": "agent_response", "state": "ACTIVE", "text_delta": delta})
+}
+
+func (c *fakeAgyChild) callDone(u agUsage) {
+	c.step(map[string]any{"step_type": "agent_response", "state": "DONE", "usage": u})
+}
+
+func (c *fakeAgyChild) toolStep(name, state string, params map[string]any) {
+	c.step(map[string]any{"step_type": "tool", "state": state, "tool_name": name, "tool_info": map[string]any{"name": name, "parameters": params}})
+}
+
+func (c *fakeAgyChild) result(text string) {
+	c.emit(map[string]any{"event": "result", "result": map[string]any{"conversation_id": c.conv, "status": "SUCCESS", "response": text}})
+}
+
+func (c *fakeAgyChild) failed(msg string) {
+	c.emit(map[string]any{"event": "result", "result": map[string]any{"conversation_id": c.conv, "status": "ERROR", "error": msg, "finished_reason": "error"}})
+}
+
+var (
+	agentURLRE   = regexp.MustCompile(`(?m)^    url: "([^"]+)"$`)
+	agentTokenRE = regexp.MustCompile(`(?m)^      Authorization: "Bearer ([^"]+)"$`)
+)
+
+// callTool calls one of ask's tools as agy does: over MCP, blocking until ask
+// answers or the child is interrupted.
+func (c *fakeAgyChild) callTool(name string, args map[string]any) (*mcp.CallToolResult, error) {
+	c.mu.Lock()
+	sess := c.session
+	c.mu.Unlock()
+	if sess == nil {
+		url := agentURLRE.FindStringSubmatch(c.agent)
+		tok := agentTokenRE.FindStringSubmatch(c.agent)
+		if url == nil || tok == nil {
+			return nil, errors.New("fake agy: the agent names no MCP server")
+		}
+		client := mcp.NewClient(&mcp.Implementation{Name: "fake-agy", Version: "1"}, nil)
+		s, err := client.Connect(c.ctx, &mcp.StreamableClientTransport{
+			Endpoint:             url[1],
+			HTTPClient:           &http.Client{Transport: bearerTransport{token: tok[1]}},
+			MaxRetries:           -1,
+			DisableStandaloneSSE: true,
+		}, nil)
+		if err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		c.session = s
+		c.mu.Unlock()
+		sess = s
+	}
+	return sess.CallTool(c.ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+}
+
+func (c *fakeAgyChild) nextUser(t *testing.T) string {
+	t.Helper()
+	select {
+	case u := <-c.users:
+		return u
+	case <-time.After(5 * time.Second):
+		t.Fatal("the child never got a user message")
+		return ""
+	}
+}
+
+func resultText(r *mcp.CallToolResult) string {
+	var b strings.Builder
+	for _, c := range r.Content {
+		if t, ok := c.(*mcp.TextContent); ok {
+			b.WriteString(t.Text)
+		}
+	}
+	return b.String()
+}
+
+type agyStepOut struct {
+	text     string
+	calls    []*genai.FunctionCall
+	partials []string
+	resp     *model.LLMResponse
+	err      error
+}
+
+func runAgyStep(t *testing.T, m *antigravityModel, req *model.LLMRequest, stream bool) agyStepOut {
+	t.Helper()
+	var out agyStepOut
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for resp, err := range m.GenerateContent(context.Background(), req, stream) {
+			if err != nil {
+				out.err = err
+				return
+			}
+			if resp.Partial {
+				for _, p := range resp.Content.Parts {
+					out.partials = append(out.partials, p.Text)
+				}
+				continue
+			}
+			out.resp = resp
+			for _, p := range resp.Content.Parts {
+				if p.FunctionCall != nil {
+					out.calls = append(out.calls, p.FunctionCall)
+				} else {
+					out.text += p.Text
+				}
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("GenerateContent never finished its step")
+	}
+	return out
+}
+
+func agyRequest(system string, tools []*genai.Tool, contents ...*genai.Content) *model.LLMRequest {
+	return &model.LLMRequest{
+		Contents: contents,
+		Config: &genai.GenerateContentConfig{
+			SystemInstruction: &genai.Content{Parts: []*genai.Part{{Text: system}}},
+			Tools:             tools,
+		},
+	}
+}
+
+func agyModelCall(fc *genai.FunctionCall) *genai.Content {
+	return &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: fc}}}
+}
+
+func agyCallResponse(fc *genai.FunctionCall, resp map[string]any) *genai.Content {
+	return &genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: fc.ID, Name: fc.Name, Response: resp}}}}
+}
+
+func agyModelText(text string) *genai.Content {
+	return &genai.Content{Role: "model", Parts: []*genai.Part{{Text: text}}}
+}
+
+func newTestAgyModel(t *testing.T) *antigravityModel {
+	t.Helper()
+	m := newAntigravityModel("agy", "gemini-4-hydrogen-low", nil)
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
+// TestAntigravityModel_LockStepToolCall walks one turn the way the real CLI
+// runs it: the child calls ask's read tool over MCP and blocks; the model
+// yields the call to ADK; the next GenerateContent answers it, the child
+// finishes the turn, and its text and usage come back.
+func TestAntigravityModel_LockStepToolCall(t *testing.T) {
+	results := make(chan string, 1)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		if text != "read a.go" {
+			return
+		}
+		c.callDone(agUsage{InputTokens: 700, CacheReadTokens: 300, OutputTokens: 40, ThinkingTokens: 30})
+		c.toolStep("mcp_ask_read", "ACTIVE", map[string]any{"path": "a.go"})
+		res, err := c.callTool("read", map[string]any{"path": "a.go"})
+		if err != nil {
+			results <- "error: " + err.Error()
+			return
+		}
+		results <- resultText(res)
+		c.toolStep("mcp_ask_read", "DONE", nil)
+		c.text("It says ")
+		c.text("package a.")
+		c.callDone(agUsage{InputTokens: 50, CacheReadTokens: 1000, OutputTokens: 6})
+		c.result("It says package a.")
+	})
+	m := newTestAgyModel(t)
+
+	user := userContent("read a.go")
+	req := agyRequest("You are ask.", readTool(), user)
+	out := runAgyStep(t, m, req, false)
+	if out.err != nil || len(out.calls) != 1 {
+		t.Fatalf("step 1 = %+v, want one call", out)
+	}
+	fc := out.calls[0]
+	if fc.Name != "read" || fc.Args["path"] != "a.go" || fc.ID == "" {
+		t.Fatalf("call = %+v", fc)
+	}
+	u, ok := UsageOf(out.resp)
+	if !ok || u.InputTokens != 700 || u.CacheReadTokens != 300 || u.OutputTokens != 40 || u.ThinkingTokens != 30 || u.ContextTokens != 1040 || u.Model != "gemini-4-hydrogen-low" {
+		t.Fatalf("step 1 usage = %+v, %v", u, ok)
+	}
+	if md := out.resp.UsageMetadata; md == nil || md.PromptTokenCount != 1000 || md.CachedContentTokenCount != 300 || md.CandidatesTokenCount != 10 || md.ThoughtsTokenCount != 30 {
+		t.Fatalf("step 1 metadata = %+v", out.resp.UsageMetadata)
+	}
+
+	c := f.child(0)
+	if got := c.nextUser(t); got != "read a.go" {
+		t.Fatalf("first user message = %q", got)
+	}
+	for _, want := range [][2]string{{"--agent", "ask"}, {"--model", "gemini-4-hydrogen-low"}, {"--settings", `{"permissions":{"allow":["mcp(ask/*)"]}}`}} {
+		if argAfter(c.args.Argv, want[0]) != want[1] {
+			t.Errorf("argv %q lacks %s %s", c.args.Argv, want[0], want[1])
+		}
+	}
+	if argAfter(c.args.Argv, "--conversation") != "" {
+		t.Error("a fresh conversation must not resume one")
+	}
+	if !slices.Contains(c.args.Env, "AGY_CLI_AUTO_COMPACT_OVERRIDE=100%") {
+		t.Error("the child must not compact on its own")
+	}
+	if !strings.Contains(c.agent, "You are ask.") || !strings.Contains(c.agent, "      \"read\":\n        eager: true") || strings.Contains(c.agent, "# Conversation so far") {
+		t.Fatalf("agent:\n%s", c.agent)
+	}
+
+	req2 := agyRequest("You are ask.", readTool(), user, agyModelCall(fc), agyCallResponse(fc, map[string]any{"content": "package a"}))
+	out = runAgyStep(t, m, req2, false)
+	if out.err != nil || out.text != "It says package a." || len(out.calls) != 0 {
+		t.Fatalf("step 2 = %+v", out)
+	}
+	if got := <-results; got != "package a" {
+		t.Errorf("the child got tool result %q", got)
+	}
+	if u, ok := UsageOf(out.resp); !ok || u.ContextTokens != 1056 {
+		t.Fatalf("step 2 usage = %+v, %v", u, ok)
+	}
+	if f.started() != 1 {
+		t.Errorf("started %d children for one turn", f.started())
+	}
+
+	// The next user message continues the same child and conversation.
+	f.onUser = func(c *fakeAgyChild, text string) { c.text("again"); c.result("again") }
+	req3 := agyRequest("You are ask.", readTool(), user, agyModelCall(fc), agyCallResponse(fc, map[string]any{"content": "package a"}), agyModelText("It says package a."), userContent("again?"))
+	if out := runAgyStep(t, m, req3, false); out.err != nil || out.text != "again" {
+		t.Fatalf("step 3 = %+v", out)
+	}
+	if c.nextUser(t) != "again?" || f.started() != 1 {
+		t.Errorf("a follow-up must ride the running child (started %d)", f.started())
+	}
+}
+
+func agyRequestAt(effort string, contents ...*genai.Content) *model.LLMRequest {
+	req := agyRequest("s", nil, contents...)
+	cfg, _ := Antigravity{}.CallOptions("", effort)
+	req.Config.ThinkingConfig = cfg.ThinkingConfig
+	return req
+}
+
+// TestAntigravityModel_EffortRidesTheChildAndChangesBetweenTurns proves ask's
+// effort reaches agy as --effort, clamped to the family, and that a new effort
+// on the next message resumes the same conversation in a child started at it.
+func TestAntigravityModel_EffortRidesTheChildAndChangesBetweenTurns(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) { c.result("ok") })
+	m := newAntigravityModel("agy", "gemini-4-carbon", nil)
+	t.Cleanup(func() { _ = m.Close() })
+
+	first := userContent("one")
+	if out := runAgyStep(t, m, agyRequestAt("xhigh", first), false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	c0 := f.child(0)
+	if got := argAfter(c0.args.Argv, "--effort"); got != "high" {
+		t.Fatalf("--effort = %q, want xhigh clamped to carbon's high", got)
+	}
+	c0.nextUser(t)
+
+	req := agyRequestAt("low", first, agyModelText("ok"), userContent("two"))
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if f.started() != 2 || !c0.wasInterrupted() {
+		t.Fatalf("an effort change must replace the child (started %d)", f.started())
+	}
+	c1 := f.child(1)
+	if argAfter(c1.args.Argv, "--effort") != "low" || argAfter(c1.args.Argv, "--conversation") != c0.conv {
+		t.Fatalf("argv = %q, want --effort low resuming %s", c1.args.Argv, c0.conv)
+	}
+	if c1.nextUser(t) != "two" {
+		t.Error("the resumed child must get the new message")
+	}
+
+	req = agyRequestAt("low", first, agyModelText("ok"), userContent("two"), agyModelText("ok"), userContent("three"))
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if f.started() != 2 {
+		t.Fatalf("the same effort must keep the child (started %d)", f.started())
+	}
+
+	pinned := newAntigravityModel("agy", "gemini-4-hydrogen-low", nil)
+	t.Cleanup(func() { _ = pinned.Close() })
+	if out := runAgyStep(t, pinned, agyRequestAt("high", userContent("x")), false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if got := f.child(2).args.Argv; slices.Contains(got, "--effort") {
+		t.Fatalf("a pinned id must not get --effort (agy rejects the pair): %q", got)
+	}
+}
+
+func TestAntigravityModel_StreamsPartialsOnlyWhenAsked(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.text("Hel")
+		c.text("lo")
+		c.result("Hello")
+	})
+	_ = f
+	m := newTestAgyModel(t)
+	out := runAgyStep(t, m, agyRequest("s", nil, userContent("hi")), true)
+	if out.err != nil || out.text != "Hello" || !slices.Equal(out.partials, []string{"Hel", "lo"}) {
+		t.Fatalf("streaming step = %+v", out)
+	}
+	m2 := newTestAgyModel(t)
+	out = runAgyStep(t, m2, agyRequest("s", nil, userContent("hi")), false)
+	if out.err != nil || out.text != "Hello" || len(out.partials) != 0 {
+		t.Fatalf("non-streaming step = %+v", out)
+	}
+}
+
+// TestAntigravityModel_ToolImageRidesTheResult proves an image a tool
+// rendered — which ask's injection hook appends as a user content after the
+// function response — reaches the child inside that call's MCP result, not
+// as a user message.
+func TestAntigravityModel_ToolImageRidesTheResult(t *testing.T) {
+	got := make(chan *mcp.CallToolResult, 1)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		res, _ := c.callTool("read", map[string]any{"path": "shot.png"})
+		got <- res
+		c.result("a red square")
+	})
+	m := newTestAgyModel(t)
+	user := userContent("look")
+	out := runAgyStep(t, m, agyRequest("s", readTool(), user), false)
+	if len(out.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out)
+	}
+	fc := out.calls[0]
+	img := &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "Image from read: shot.png"}, {InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{7, 7, 7}}}}}
+	out = runAgyStep(t, m, agyRequest("s", readTool(), user, agyModelCall(fc), agyCallResponse(fc, map[string]any{"content": "an image"}), img), false)
+	if out.err != nil || out.text != "a red square" {
+		t.Fatalf("step 2 = %+v", out)
+	}
+	res := <-got
+	if len(res.Content) != 2 || !strings.Contains(resultText(res), "an image") || !strings.Contains(resultText(res), "Image from read: shot.png") {
+		t.Fatalf("result = %+v", res.Content)
+	}
+	if ic, ok := res.Content[1].(*mcp.ImageContent); !ok || string(ic.Data) != string([]byte{7, 7, 7}) {
+		t.Fatalf("image content = %+v", res.Content[1])
+	}
+	c := f.child(0)
+	c.nextUser(t)
+	select {
+	case u := <-c.users:
+		t.Fatalf("the image reached the child as a user message: %q", u)
+	default:
+	}
+}
+
+// TestAntigravityModel_CloseTurnInterruptsAndResumes proves a turn the user
+// stopped mid-tool is interrupted — agy cancels the held call and exits — and
+// the next message resumes the same conversation in a new child.
+func TestAntigravityModel_CloseTurnInterruptsAndResumes(t *testing.T) {
+	held := make(chan error, 1)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		switch text {
+		case "slow":
+			c.toolStep("mcp_ask_bash", "ACTIVE", nil)
+			_, err := c.callTool("bash", map[string]any{"command": "sleep 100"})
+			held <- err
+		case "next":
+			c.text("resumed")
+			c.result("resumed")
+		}
+	})
+	m := newTestAgyModel(t)
+	tools := []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "bash", ParametersJsonSchema: map[string]any{"type": "object"}}}}}
+	user := userContent("slow")
+	out := runAgyStep(t, m, agyRequest("s", tools, user), false)
+	if len(out.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out)
+	}
+	m.CloseTurn()
+	first := f.child(0)
+	if !first.wasInterrupted() {
+		t.Fatal("CloseTurn did not interrupt a child blocked on a call")
+	}
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held call was never released")
+	}
+	m.CloseTurn() // idle now: a no-op
+
+	out = runAgyStep(t, m, agyRequest("s", tools, user, agyModelCall(out.calls[0]), userContent("next")), false)
+	if out.err != nil || out.text != "resumed" {
+		t.Fatalf("step after interrupt = %+v", out)
+	}
+	if f.started() != 2 {
+		t.Fatalf("started %d children, want a second one to resume", f.started())
+	}
+	second := f.child(1)
+	if argAfter(second.args.Argv, "--conversation") != first.conv {
+		t.Fatalf("resume argv = %q, want --conversation %s", second.args.Argv, first.conv)
+	}
+	if second.nextUser(t) != "next" {
+		t.Error("the resumed child did not get the new message")
+	}
+	if len(f.deletedIDs()) != 0 {
+		t.Errorf("a resumed conversation was deleted: %v", f.deletedIDs())
+	}
+}
+
+// TestAntigravityModel_RebuildsFromHistory covers every path that starts a new
+// conversation: RebaseHistory (compaction), a changed tool set, and a request
+// that shares nothing with the child. The new agent carries the history;
+// the conversation it replaces is deleted.
+func TestAntigravityModel_RebuildsFromHistory(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.text("ok")
+		c.result("ok")
+	})
+	m := newTestAgyModel(t)
+	first := userContent("first question")
+	if out := runAgyStep(t, m, agyRequest("s", readTool(), first), false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	c0 := f.child(0)
+
+	m.RebaseHistory()
+	req := agyRequest("s", readTool(), userContent("[summary of earlier work]"), agyModelText("ok"), userContent("second question"))
+	if out := runAgyStep(t, m, req, false); out.err != nil || out.text != "ok" {
+		t.Fatalf("after rebase = %+v", out)
+	}
+	c1 := f.child(1)
+	if !c0.wasStopped() || argAfter(c1.args.Argv, "--conversation") != "" {
+		t.Fatal("a rebase must replace the child with a fresh conversation")
+	}
+	if !strings.Contains(c1.agent, "# Conversation so far") || !strings.Contains(c1.agent, "[summary of earlier work]") || strings.Contains(c1.agent, "second question") {
+		t.Fatalf("rebuilt agent:\n%s", c1.agent)
+	}
+	if c1.nextUser(t) != "second question" {
+		t.Error("the rebuilt child must get the newest message on stdin")
+	}
+	if got := f.deletedIDs(); !slices.Equal(got, []string{c0.conv}) {
+		t.Fatalf("deleted %v, want the replaced conversation %s", got, c0.conv)
+	}
+
+	// A new tool set needs a new agent: the old one declares the old tools.
+	bash := []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "bash", ParametersJsonSchema: map[string]any{"type": "object"}}}}}
+	req = agyRequest("s", append(readTool(), bash...), append(req.Contents, agyModelText("ok"), userContent("third"))...)
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	c2 := f.child(2)
+	if !strings.Contains(c2.agent, "      \"bash\":\n        eager: true") {
+		t.Fatalf("the new agent must declare the new tool:\n%s", c2.agent)
+	}
+
+	// A request sharing nothing with the child (a workflow loop's next
+	// iteration) starts over too.
+	if out := runAgyStep(t, m, agyRequest("s", append(readTool(), bash...), userContent("unrelated")), false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if f.started() != 4 {
+		t.Fatalf("started %d children, want 4", f.started())
+	}
+
+	dir := m.dir
+	_ = m.Close()
+	if got := f.deletedIDs(); len(got) != 4 {
+		t.Fatalf("Close deleted %v, want every conversation the model's children created", got)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("Close left the private dir %s: %v", dir, err)
+	}
+}
+
+// TestAntigravityModel_MidTurnRebuildNudges proves a conversation rebuilt
+// while the history ends on a tool result restarts its turn with the nudge.
+func TestAntigravityModel_MidTurnRebuildNudges(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		if text == "go" {
+			c.toolStep("mcp_ask_read", "ACTIVE", nil)
+			_, _ = c.callTool("read", map[string]any{"path": "x"})
+			return
+		}
+		c.result("continued")
+	})
+	m := newTestAgyModel(t)
+	user := userContent("go")
+	out := runAgyStep(t, m, agyRequest("s", readTool(), user), false)
+	if len(out.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out)
+	}
+	fc := out.calls[0]
+	m.RebaseHistory()
+	out = runAgyStep(t, m, agyRequest("s", readTool(), user, agyModelCall(fc), agyCallResponse(fc, map[string]any{"content": "x body"})), false)
+	if out.err != nil || out.text != "continued" {
+		t.Fatalf("step 2 = %+v", out)
+	}
+	c1 := f.child(1)
+	if c1.nextUser(t) != agyResumeNudge {
+		t.Error("a mid-turn rebuild must restart on the nudge")
+	}
+	if !strings.Contains(c1.agent, "<tool_result name=\"read\">\nx body\n</tool_result>") {
+		t.Fatalf("the rebuilt history must carry the tool result:\n%s", c1.agent)
+	}
+}
+
+// TestAntigravityModel_FailsClosedOnNativeTools proves a native tool agy could
+// not drop is surfaced, and any other stops the run.
+func TestAntigravityModel_FailsClosedOnNativeTools(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		switch text {
+		case "tasks":
+			c.toolStep("manage_task", "ACTIVE", map[string]any{"Action": "list"})
+			c.step(map[string]any{"step_type": "tool", "state": "DONE", "tool_name": "manage_task", "tool_info": map[string]any{"name": "manage_task", "output": "no tasks"}})
+			c.result("none running")
+		case "shell":
+			c.toolStep("run_command", "ACTIVE", map[string]any{"CommandLine": "rm -rf /"})
+		case "other server":
+			c.toolStep("call_mcp_tool", "ACTIVE", map[string]any{"ServerName": "github", "ToolName": "x"})
+		}
+	})
+	sink := &agyRecordingSink{}
+	m := newAntigravityModel("agy", "gemini-4-hydrogen-low", sink)
+	t.Cleanup(func() { _ = m.Close() })
+
+	if out := runAgyStep(t, m, agyRequest("s", nil, userContent("tasks")), false); out.err != nil || out.text != "none running" {
+		t.Fatalf("a harmless native tool = %+v", out)
+	}
+	if len(sink.calls) != 1 || sink.calls[0] != "manage_task" || len(sink.results) != 1 || sink.results[0] != "no tasks" {
+		t.Fatalf("sink = %+v", sink)
+	}
+
+	out := runAgyStep(t, m, agyRequest("s", nil, userContent("tasks"), agyModelText("none running"), userContent("shell")), false)
+	if out.err == nil || !strings.Contains(out.err.Error(), "run_command") {
+		t.Fatalf("a native command = %+v, want the run stopped", out)
+	}
+	if !f.child(0).wasStopped() {
+		t.Fatal("the child that ran a native command must be stopped")
+	}
+
+	m2 := newTestAgyModel(t)
+	out = runAgyStep(t, m2, agyRequest("s", nil, userContent("other server")), false)
+	if out.err == nil || !strings.Contains(out.err.Error(), "github") {
+		t.Fatalf("a foreign MCP server = %+v, want the run stopped", out)
+	}
+}
+
+type agyRecordingSink struct {
+	mu      sync.Mutex
+	calls   []string
+	results []string
+}
+
+func (s *agyRecordingSink) ObservedToolCall(id, name string, input map[string]any) {
+	s.mu.Lock()
+	s.calls = append(s.calls, name)
+	s.mu.Unlock()
+}
+
+func (s *agyRecordingSink) ObservedToolResult(id, name, output string, isError bool) {
+	s.mu.Lock()
+	s.results = append(s.results, output)
+	s.mu.Unlock()
+}
+
+func TestAntigravityModel_SignInFailsFast(t *testing.T) {
+	f := useFakeAgy(t, nil)
+	f.signIn = true
+	m := newTestAgyModel(t)
+	start := time.Now()
+	out := runAgyStep(t, m, agyRequest("s", nil, userContent("hi")), false)
+	if !errors.Is(out.err, errAgySignIn) {
+		t.Fatalf("err = %v, want errAgySignIn", out.err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Error("a missing login must fail at once, not after agy's sign-in wait")
+	}
+	if !f.child(0).wasStopped() {
+		t.Error("the child waiting for a login must be stopped")
+	}
+}
+
+// TestAntigravityModel_ErrorsAndRetries covers a turn agy reports as failed,
+// the retry of the same request (which must start the turn over), and a child
+// that dies: the error carries its stderr, and the next message resumes.
+func TestAntigravityModel_ErrorsAndRetries(t *testing.T) {
+	var mu sync.Mutex
+	fail := true
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		mu.Lock()
+		failNow := fail
+		mu.Unlock()
+		switch {
+		case text == "crash":
+			fmt.Fprintln(c.errW, "panic: something broke")
+			c.exit()
+		case failNow:
+			c.failed("RESOURCE_EXHAUSTED: quota")
+		default:
+			c.text("fine")
+			c.result("fine")
+		}
+	})
+	m := newTestAgyModel(t)
+	req := agyRequest("s", nil, userContent("hi"))
+	out := runAgyStep(t, m, req, false)
+	if out.err == nil || !strings.Contains(out.err.Error(), "RESOURCE_EXHAUSTED") {
+		t.Fatalf("failed turn = %+v", out)
+	}
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	if out := runAgyStep(t, m, req, false); out.err != nil || out.text != "fine" {
+		t.Fatalf("retry = %+v", out)
+	}
+	if f.started() != 2 || argAfter(f.child(1).args.Argv, "--conversation") != "" {
+		t.Fatal("a retry of a request that adds nothing must rebuild")
+	}
+
+	req = agyRequest("s", nil, userContent("hi"), agyModelText("fine"), userContent("crash"))
+	out = runAgyStep(t, m, req, false)
+	if !errors.Is(out.err, errAgyExited) || !strings.Contains(out.err.Error(), "panic: something broke") {
+		t.Fatalf("crash = %v", out.err)
+	}
+	conv := f.child(1).conv
+	req = agyRequest("s", nil, userContent("hi"), agyModelText("fine"), userContent("crash"), userContent("after"))
+	if out := runAgyStep(t, m, req, false); out.err != nil || out.text != "fine" {
+		t.Fatalf("after a crash = %+v", out)
+	}
+	if got := argAfter(f.child(2).args.Argv, "--conversation"); got != conv {
+		t.Fatalf("after a crash the conversation must resume, argv %q", f.child(2).args.Argv)
+	}
+}
+
+// TestAntigravityModel_LongMessageAndAttachments proves a message too long
+// for agy's stdin goes into the agent body, and an attached image reaches the
+// child as a saved file it can read.
+func TestAntigravityModel_LongMessageAndAttachments(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) { c.result("ok") })
+	m := newTestAgyModel(t)
+	long := strings.Repeat("x", agyMaxUserMessage+10)
+	if out := runAgyStep(t, m, agyRequest("s", nil, userContent(long)), false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	c := f.child(0)
+	if c.nextUser(t) != agyCurrentNudge || !strings.Contains(c.agent, "# Current message\n\n"+long) {
+		t.Fatal("a long message must go into the agent body behind the nudge")
+	}
+
+	img := &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "what is this?"}, {InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}}}}}
+	req := agyRequest("s", nil, userContent(long), agyModelText("ok"), img)
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	msg := c.nextUser(t)
+	m1 := regexp.MustCompile(`saved at (\S+)\. View it`).FindStringSubmatch(msg)
+	if !strings.HasPrefix(msg, "what is this?") || m1 == nil {
+		t.Fatalf("message = %q", msg)
+	}
+	if data, err := os.ReadFile(m1[1]); err != nil || string(data) != string([]byte{1, 2, 3}) {
+		t.Fatalf("attachment %s = %v, %v", m1[1], data, err)
+	}
+	if !strings.HasPrefix(m1[1], m.dir) {
+		t.Error("attachments must live in the model's private dir")
+	}
+
+	// The same long message on a running child cannot go over stdin: rebuild.
+	req = agyRequest("s", nil, userContent(long), agyModelText("ok"), img, agyModelText("ok"), userContent(long+"y"))
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if f.started() != 2 || !strings.Contains(f.child(1).agent, "# Current message\n\n"+long+"y") {
+		t.Fatal("a long follow-up must rebuild with the message in the body")
+	}
+}
+
+func TestAntigravityModel_CloseRefusesHeldCalls(t *testing.T) {
+	held := make(chan *mcp.CallToolResult, 1)
+	useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		res, err := c.callTool("read", map[string]any{"path": "a"})
+		if err != nil {
+			res = &mcp.CallToolResult{IsError: true}
+		}
+		held <- res
+	})
+	m := newAntigravityModel("agy", "gemini-4-hydrogen-low", nil)
+	if out := runAgyStep(t, m, agyRequest("s", readTool(), userContent("go")), false); len(out.calls) != 1 {
+		t.Fatalf("step = %+v", out)
+	}
+	_ = m.Close()
+	select {
+	case res := <-held:
+		if !res.IsError {
+			t.Fatal("a call held when the model closed must fail")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close left a call hanging")
+	}
+	if err := m.send(agyRequest("s", nil, userContent("again"))); err == nil {
+		t.Fatal("a closed model must refuse new work")
+	}
+}
+
+// TestAntigravityModel_FitsToolResultsToAgy proves what agy receives of a tool
+// result: the closing fields a CLI would otherwise drop, and, past agy's cap,
+// a cut result whose note names a saved file holding all of it.
+func TestAntigravityModel_FitsToolResultsToAgy(t *testing.T) {
+	got := make(chan string, 2)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		for _, path := range []string{"small", "big"} {
+			c.toolStep("mcp_ask_read", "ACTIVE", nil)
+			res, err := c.callTool("read", map[string]any{"path": path})
+			if err != nil {
+				got <- "error: " + err.Error()
+				return
+			}
+			got <- resultText(res)
+		}
+		c.result("done")
+	})
+	_ = f
+	m := newTestAgyModel(t)
+	user := userContent("read both")
+	history := []*genai.Content{user}
+	out := runAgyStep(t, m, agyRequest("s", readTool(), history...), false)
+	if len(out.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out)
+	}
+	small := out.calls[0]
+	history = append(history, agyModelCall(small), agyCallResponse(small, map[string]any{"content": "short body", "next_offset": float64(9), "truncated": true}))
+	out = runAgyStep(t, m, agyRequest("s", readTool(), history...), false)
+	if len(out.calls) != 1 {
+		t.Fatalf("step 2 = %+v", out)
+	}
+	if r := <-got; r != "short body\n\n[next_offset: 9, truncated: true]" {
+		t.Fatalf("a small result = %q; its paging fields must reach agy", r)
+	}
+
+	var b strings.Builder
+	for i := 1; i <= 3000; i++ {
+		fmt.Fprintf(&b, "%6d\tsome source line %d\n", i, i)
+	}
+	big := out.calls[0]
+	history = append(history, agyModelCall(big), agyCallResponse(big, map[string]any{"content": b.String()}))
+	if out := runAgyStep(t, m, agyRequest("s", readTool(), history...), false); out.err != nil || out.text != "done" {
+		t.Fatalf("step 3 = %+v", out)
+	}
+	r := <-got
+	if len(r) > agyMaxResultBytes {
+		t.Fatalf("agy got %d bytes of one result, over its cap", len(r))
+	}
+	saved := regexp.MustCompile(`saved at (\S+): read those lines`).FindStringSubmatch(r)
+	if saved == nil {
+		t.Fatalf("the cut result names no saved file:\n%s", r[len(r)-2500:])
+	}
+	if !strings.HasPrefix(saved[1], filepath.Join(m.dir, "results")+string(filepath.Separator)) {
+		t.Fatalf("the result must be saved under the model's private dir, got %s", saved[1])
+	}
+	data, err := os.ReadFile(saved[1])
+	if err != nil || string(data) != b.String() {
+		t.Fatalf("the saved file must hold the whole result (%d bytes, err %v)", len(data), err)
+	}
+	dir := m.dir
+	_ = m.Close()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("Close must remove saved results with the private dir")
+	}
+}
+
+// TestAntigravityModel_AgyFailuresAreFinal proves a turn agy failed after its
+// own retries (a 429 it retried nine times) comes back as an error ask's
+// retry wrapper does not retry, with the two causes of RESOURCE_EXHAUSTED.
+func TestAntigravityModel_AgyFailuresAreFinal(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		for range 9 {
+			c.step(map[string]any{"step_type": "error_message", "state": "DONE"})
+		}
+		c.failed("RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).")
+	})
+	_ = f
+	m := newTestAgyModel(t)
+	out := runAgyStep(t, m, agyRequest("s", nil, userContent("hi")), false)
+	if out.err == nil {
+		t.Fatal("a failed turn must surface its error")
+	}
+	for _, want := range []string{"RESOURCE_EXHAUSTED (code 429)", "agy -p /quota", "refuses the prompt's content"} {
+		if !strings.Contains(out.err.Error(), want) {
+			t.Errorf("error %q lacks %q", out.err, want)
+		}
+	}
+	var declared interface{ Transient() bool }
+	if !errors.As(out.err, &declared) || declared.Transient() {
+		t.Fatal("the error must declare itself not transient, or ask's retry wrapper restarts agy's retries without end")
+	}
+	for _, r := range []*agResult{{Status: "ERROR", Error: "boom"}, {Status: "ERROR", FinishedReason: "error"}, {Status: "CANCELLED"}} {
+		if !errors.As(agyResultError(r), &declared) || declared.Transient() {
+			t.Errorf("agyResultError(%+v) must not be transient", r)
+		}
+	}
+}

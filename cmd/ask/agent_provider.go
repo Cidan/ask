@@ -199,6 +199,7 @@ func setupAgentSessionTools(s *agentSession, cfg askConfig) {
 		return s.provider != nil && s.provider.SupportsImages(s.modelID)
 	}
 	env.SupportsImages = supportsImages
+	env.OutputLimit = providers.ToolOutputLimit(s.provider)
 	imageSink := agentNewImageSink()
 	env.ImageSink = imageSink
 	s.coreTools = []tools.Tool{

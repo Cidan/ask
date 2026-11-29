@@ -184,6 +184,46 @@ func RunADKTool(ctx agent.Context, t tool.Tool, args any) (map[string]any, error
 	return rt.Run(ctx, args)
 }
 
+// DispatchThrough is a decorator's ProcessRequest: it packs inner's
+// declaration and makes outer the tool ADK runs for that name. ADK
+// dispatches a function call to whatever tool put itself in req.Tools during
+// ProcessRequest, so a decorator that only forwarded the call left its inner
+// tool registered, and its own Run never ran.
+func DispatchThrough(ctx agent.Context, req *model.LLMRequest, outer tool.Tool, inner any) error {
+	if rp, ok := inner.(interface {
+		ProcessRequest(ctx agent.Context, req *model.LLMRequest) error
+	}); ok {
+		if err := rp.ProcessRequest(ctx, req); err != nil {
+			return err
+		}
+	}
+	if req.Tools == nil {
+		req.Tools = map[string]any{}
+	}
+	if _, ok := req.Tools[outer.Name()]; ok {
+		req.Tools[outer.Name()] = outer
+		return nil
+	}
+	req.Tools[outer.Name()] = outer
+	dp, ok := outer.(interface {
+		Declaration() *genai.FunctionDeclaration
+	})
+	if !ok || dp.Declaration() == nil {
+		return nil
+	}
+	if req.Config == nil {
+		req.Config = &genai.GenerateContentConfig{}
+	}
+	for _, t := range req.Config.Tools {
+		if t != nil && t.FunctionDeclarations != nil {
+			t.FunctionDeclarations = append(t.FunctionDeclarations, dp.Declaration())
+			return nil
+		}
+	}
+	req.Config.Tools = append(req.Config.Tools, &genai.Tool{FunctionDeclarations: []*genai.FunctionDeclaration{dp.Declaration()}})
+	return nil
+}
+
 // AsADKTool passes through an ADK Tool or adapts it to ensure llmagent compatibility.
 func AsADKTool(t Tool) (tool.Tool, error) {
 	if t == nil {

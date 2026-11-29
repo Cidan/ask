@@ -576,7 +576,7 @@ func (m *claudeCodeModel) answerCall(fr *genai.FunctionResponse) {
 		return
 	}
 	delete(m.pending, fr.ID)
-	text, isErr := ccToolResultText(fr.Response)
+	text, isErr := cliToolResultText(fr.Response)
 	if text == "" {
 		text = "(no output)"
 	}

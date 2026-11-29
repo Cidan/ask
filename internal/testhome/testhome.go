@@ -64,9 +64,13 @@ func UseRealHome(t *testing.T) {
 	t.Setenv("HOME", realHome)
 }
 
-// NoClaude is the env pair that points the Claude Code provider at a binary
-// that does not exist, so a test that reaches it (a model listing over the
-// real registry) fails fast instead of starting the real CLI.
+// NoClaude is the env pairs that point the subprocess-backed providers
+// (Claude Code, Antigravity) at binaries that do not exist, so a test that
+// reaches one (a model listing over the real registry) fails fast instead of
+// starting the real CLI.
 func NoClaude() []string {
-	return []string{"ASK_CLAUDE_BIN", filepath.Join(os.TempDir(), "ask-test-no-claude")}
+	return []string{
+		"ASK_CLAUDE_BIN", filepath.Join(os.TempDir(), "ask-test-no-claude"),
+		"ASK_AGY_BIN", filepath.Join(os.TempDir(), "ask-test-no-agy"),
+	}
 }

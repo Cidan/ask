@@ -61,6 +61,13 @@ the registry; nothing outside `pkg/providers` may name a provider.
   stopped it, or it failed mid-tool — ends it, so the next message starts a
   turn rather than steering the stopped one. Wrappers (`retryingModel`,
   the usage wrapper) forward all three.
+- `ToolOutputLimiter` marks a provider whose model takes at most a given
+  number of bytes of one tool result (Antigravity).
+  `providers.ToolOutputLimit(p)` reads it into `ToolEnv.OutputLimit` for a
+  tab (`setupAgentSessionTools`), a headless run (`ToolFactoryArgs`), and
+  a headless workflow step (its own provider's). A TUI workflow step runs
+  on the chat session's tools, so it pages to the chat provider's limit;
+  the provider cuts anything still too long on its own side.
 - Pin every implementation: `var _ Provider = Name{}` (and
   `var _ ModelLister = Name{}` when it lists models).
 - `Register` panics on a malformed provider (empty id; a setting key
@@ -70,8 +77,8 @@ the registry; nothing outside `pkg/providers` may name a provider.
 ## Providers today
 
 `builtin` in provider.go is `[]Provider{Vertex{}, OpenRouter{},
-ClaudeCode{}}`; Vertex is `DefaultProviderID()`. All three implement
-`ModelLister`.
+ClaudeCode{}, Antigravity{}}`; Vertex is `DefaultProviderID()`. All four
+implement `ModelLister`.
 
 - **Vertex** (`vertex.go`): Gemini through ADK's `gemini.NewModel` with
   `genai.BackendVertexAI`. Settings `project` (env `GOOGLE_CLOUD_PROJECT`,
@@ -177,6 +184,121 @@ ClaudeCode{}}`; Vertex is `DefaultProviderID()`. All three implement
   workflow state blocks — is not restarted; each workflow step gets a
   fresh child anyway); tab-title and workflow-step children are closed
   by their run, chat/session children by `Session.Close`.
+- **Antigravity** (`antigravity.go`, `antigravity_wire.go`,
+  `antigravity_child.go`, `antigravity_proc_{unix,windows}.go`,
+  `antigravity_agent.go`, `antigravity_mcp.go`, `antigravity_model.go`):
+  forks Google's `agy` CLI in `--input-format stream-json --output-format
+  stream-json` mode (never `-p`, which eats the next flag as its prompt)
+  and runs it with ask's tools. Setting `binary` (env `ASK_AGY_BIN`,
+  default `agy`); no `Secret` — auth is whatever `agy` is signed in as; a
+  child with no login prints `Authentication required` on stderr, which
+  `readStep` turns into `errAgySignIn` at once instead of agy's 60s
+  browser wait. **Models and effort:** `agy models` lists one id per
+  effort (`gemini-4-carbon-low`, `-medium`, `-high`); `ListModels` folds
+  them into families (`groupAntigravityModels`) and caches each family's
+  name and levels for `ModelMetaFor`, so the picker shows
+  `gemini-4-carbon` and `/effort` picks the level. A model listed without
+  an effort suffix (the orchestrators) is a family with no levels.
+  `EffortOptions` is `low medium high xhigh max`; `CallOptions` rides the
+  effort on a `ThinkingLevel` (as Claude Code's), and `agyEffortFlag`
+  turns it into `--effort`, clamped to the family's levels (agy rejects a
+  level the family lacks — carbon has no `xhigh`), omitted when unset, for
+  a family with no levels, and for a pinned id (`agySplitEffort`: agy
+  rejects `--effort` beside `gemini-4-hydrogen-low`), passed through for a
+  family no listing describes. A child keeps its effort; a request at
+  another effort resumes the conversation (`--conversation`) in a child
+  started at the new one, at the next user message (the TUI restarts the
+  session on `/effort` anyway). Default `gemini-4-carbon` (agy's own
+  default effort is medium), `CheapModel` the pinned
+  `gemini-4-hydrogen-low`, so background calls never inherit `/effort`.
+  Limits come from the family's catalog entry, for a pinned id too
+  (`antigravityCatalogID`), else by prefix (`antigravityFamilyWindow`).
+  **Tool output cap:** agy passes its model about 10,160 bytes of one MCP
+  result's text (after a 78-byte timestamp header of its own) and cuts
+  the middle out of a longer one; no setting raises it (`--settings`
+  rejects unknown keys; the MCP server keys are `command args env cwd url
+  serverUrl headers oauth authProviderType disabled enabledTools
+  disabledTools tools timeoutSeconds variables description`). ask fits
+  results itself: `Antigravity` implements `ToolOutputLimiter`
+  (`AntigravityToolOutputLimit`, 7,000), so the session's `read` pages to
+  that (`ToolEnv.OutputLimit`), and `fitResultLocked` cuts any result past
+  `agyMaxResultBytes` (10,000) at line boundaries — head, then a note
+  naming the cut lines, the saved file under `<private dir>/results/`,
+  and the `offset`/`limit` that reads them, then a 2,000-byte tail. A read
+  with a long rule appended is cut that way too. Results reach both CLIs
+  through `cliToolResultText`: the text, then every other field of the
+  result (`next_offset`, `truncated`, `exit_code`, `raw_path`) on a closing
+  line — the text field alone dropped them. **No
+  built-ins:** each child runs a generated custom agent,
+  `<private dir>/workspace/.agents/agents/ask/agent.md` (`--agent ask`),
+  with `excludeDefaultComponents`, `inheritMcp: false`,
+  `inheritCustomizations: false`, `mainAgent: true`. agy cannot drop
+  `list_resources`, `read_resource`, `manage_task` (`agyNativeTools`, none
+  can write or run anything): a step using one is surfaced through the
+  `ObservedToolSink`; any other native tool, or `call_mcp_tool` aimed at a
+  server other than `ask`, stops the child with an error (fail closed).
+  **Tools:** agy speaks MCP only over stdio or Streamable HTTP, so each
+  model runs `agyMCP`, a go-sdk server on `127.0.0.1:0` that admits only
+  `Authorization: Bearer <token>` (random per model; constant-time check;
+  any `Origin` header refused). The agent's one MCP server is that URL and
+  header, `timeoutSeconds: 86400` (agy's default 3-minute call timeout is
+  shorter than ask's sub-agents and waits), and every tool listed by name
+  as `eager: true` — a lazy tool is only reachable through
+  `call_mcp_tool` with no schema the model sees, and neither
+  `forceAllToolsEager` nor a `"*"` key works. agy names them
+  `mcp_ask_<tool>`; the agent body adds `agyToolNote` mapping those back.
+  The permission rule `mcp(ask/*)` rides `--settings`. **Lock-step:** a
+  `tools/call` handler hands the call to the model (`agyMCP.calls`) and
+  blocks until the next `GenerateContent`'s `FunctionResponse` answers it;
+  `readStep` yields once each held call's `tool` step ACTIVE event has
+  been read (the model call's usage comes just before it), else after
+  `agyCallSettle`. agy dispatches calls one at a time, so a response with
+  several calls becomes several steps. A tool-rendered image (the image
+  hook's user content after the function response) rides that call's MCP
+  result as `ImageContent`; agy's stdin is text only, so a user-attached
+  image is saved under the private dir and named in the message for the
+  `read` tool. **History:** the child holds the conversation;
+  `continueLocked` sends only what follows the `consumed` mark (as Claude
+  Code's). A conversation keeps the agent it was created with — resuming
+  ignores a rewritten `agent.md` — so a changed tool set, `RebaseHistory`,
+  the first call, a request sharing nothing with the child, a stdin
+  message over `agyMaxUserMessage` (agy silently truncates past ~192,000
+  characters), or a retry that adds nothing all start a new conversation
+  (`rebuildLocked`): ask's prompt plus the history as text
+  (`agyTranscript`) in the agent body (594 KB arrived whole), the newest
+  user message on stdin (or `agyResumeNudge` mid-turn, `agyCurrentNudge`
+  for an over-long one, which goes into the body). The replaced
+  conversation is deleted. **Interrupts:** stream-json has no in-band
+  interrupt; `CloseTurn` and a cancelled ctx send SIGINT (agy ends the
+  turn, cancels its in-flight MCP call, and exits), refuse the held calls
+  *before* waiting for the exit (a dying client can block on them), and
+  the next message resumes with `--conversation <id>`; a child that exits
+  on its own resumes the same way. stdin writes go through `writeLoop`, so
+  a child not reading stdin never blocks the model. agy's own compaction
+  is moved to the full window (`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%`).
+  **Cleanup:** every child records its conversation id; `Close` (and each
+  rebuild) deletes only those ids — `agy conversations clean --yes <id>`
+  plus `~/.gemini/antigravity-cli/brain/<id>/`, which clean leaves — so
+  other sessions and other ask processes are untouched; the private dir
+  (agent, `agy.log`, attachments) is removed. A killed ask orphans its
+  child until agy sees stdin EOF. **Failures:** agy retries a failing
+  model call itself — nine attempts over about two minutes, each an
+  `error_message` step with no text — then ends the turn with an `ERROR`
+  result. `agyResultError` returns `agyError`, whose `Transient()` is
+  false: `retryingModel` retries a transient error without bound, and an
+  agy error's text ("RESOURCE_EXHAUSTED (code 429)") reads as transient,
+  so each retry ran agy's two minutes again and the turn never ended. A
+  `RESOURCE_EXHAUSTED` error names both causes: a used-up quota (`agy -p
+  /quota`), or content the backend refuses to serve. **Backend filter:**
+  Google's backend answers some prompt text with that disguised
+  `RESOURCE_EXHAUSTED` — the dual-use sentence of `AgentCoderPrompt`
+  spells out "command-and-control" for that reason
+  (`TestAgentCoderPrompt_PassesAntigravitysFilter`). Seams:
+  `AntigravityStart` (a fake `AntigravityProcess`; `fakeAgy` in
+  `antigravity_model_test.go` also calls ask's tools as a real MCP
+  client of the agent's URL), `AntigravityDeleteConversation`,
+  `AntigravityListModels`. Opt-in live tests: `ASK_AGY_LIVE=1`
+  (`antigravity_live_test.go`, real `$HOME`).
 
 ## Decision providers (`decision.go`, `gemini_decisions.go`)
 
@@ -296,7 +418,9 @@ retry without a bound, backoff from `config.AgentRetryOptions` capped at
 error. 400/401/403/404, bad key, context-length errors, and unknown
 errors surface at once. A retry only happens before any content was
 streamed. `isTransientError` is the one classifier — extend it, do not
-add retry loops elsewhere.
+add retry loops elsewhere. An error that implements `Transient() bool`
+decides for itself ahead of the text rules: a provider whose backend
+already retried (Antigravity's `agyError`) reports its failure as final.
 
 ## Model metadata
 
@@ -313,7 +437,7 @@ first, each layer overwriting only the fields it actually knows (`merge`):
    (`vertex`→`google-vertex`, `openrouter`) are parsed. Seams:
    `ModelsDevURL`, `ModelsDevHTTPClient`, `ModelsDevCachePath`.
 3. the provider's live listing, merged through `mergeProviderNative`
-   (OpenRouter today).
+   (OpenRouter, Claude Code, Antigravity).
 
 Standing precedence policy, for every provider:
 

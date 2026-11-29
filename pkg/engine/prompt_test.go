@@ -128,6 +128,20 @@ func TestBuildSystemPrompt_NoPreToolAnnouncement(t *testing.T) {
 	}
 }
 
+// TestAgentCoderPrompt_PassesAntigravitysFilter pins the wording of the
+// dual-use sentence: Antigravity's backend refuses, as RESOURCE_EXHAUSTED, a
+// system prompt that names C2 frameworks, credential testing, and exploit
+// development together, and agy retries that refusal for about two minutes
+// before it fails the turn.
+func TestAgentCoderPrompt_PassesAntigravitysFilter(t *testing.T) {
+	if strings.Contains(AgentCoderPrompt, "C2 frameworks") {
+		t.Fatal("AgentCoderPrompt abbreviates command-and-control as C2, which Antigravity's backend refuses")
+	}
+	if !strings.Contains(AgentCoderPrompt, "command-and-control frameworks, credential testing, exploit development") {
+		t.Fatal("the dual-use sentence lost its examples")
+	}
+}
+
 func TestBuildSystemPrompt_NonRepoOmitsGit(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

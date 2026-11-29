@@ -99,7 +99,9 @@ Related: `.claude/rules/tools.md`, `.claude/rules/providers.md`,
   `UI.Retry.BackoffFactor`) clamped to `retryMaxDelay` (30s). Transient:
   429, 5xx, overload, timeout, connection errors, OpenRouter's "Provider
   returned error". Hard: 400/401/403/404, invalid key, context length,
-  `invalid_request`, anything unclassified. After content streamed, the
+  `invalid_request`, anything unclassified. An error implementing
+  `Transient() bool` overrides the text rules (Antigravity's `agyError`
+  is never transient: agy already retried). After content streamed, the
   error surfaces as-is.
 - `RunnerBuilder` (swappable): `runner.New` with `AppName: "ask"`,
   `AutoCreateSession`, `MemoryService` = `pkgmemory.Default()` when open
@@ -390,7 +392,16 @@ status from `AgentGitStatus`, 40-line cap) → `ProjectContext(cwd)` →
   one level of `{a,b}`; matched against the project-root-relative slash
   path.
 - Eager rules → `<project_rules>`. Scoped rules ride
-  `WrapContextAwareTools`, which wraps `read`, `glob`, `grep`, `ls`:
+  `WrapContextAwareTools`, which wraps `read`, `glob`, `grep`, `ls`.
+  **ADK runs the tool a `ProcessRequest` put in `req.Tools`**, not the one
+  in the agent's tool list, so every decorator's `ProcessRequest` is
+  `engine.DispatchThrough(ctx, req, outer, inner)`: it packs the inner
+  tool's declaration and points the dispatch entry at the outermost
+  wrapper. A decorator that only forwarded `ProcessRequest` left the inner
+  functiontool registered and never ran — scoped rules and file memory
+  recall reached no model on any provider until that changed
+  (`TestContextAwareTool_ADKDispatchRunsTheWrapper`,
+  `TestCoreTools_ADKDispatchesTheOutermostFileToolWrapper`):
   - on `read`, each matching scoped rule fires once per session
     (`firedRules`), appended as `## Rule for <rel> (<label>)` plus its
     linked docs — for every file a batched read names

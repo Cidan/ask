@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -623,10 +624,7 @@ func ccToolResultText(resp map[string]any) (string, bool) {
 	if legacy, ok := resp["is_error"].(bool); ok && legacy {
 		isErr = true
 	}
-	fields := []string{
-		"content", "listing", "output", "body", "results", "memories",
-		"answers", "report", "outcome", "note", "notice", "summary",
-	}
+	fields := ccResultTextFields
 	for _, f := range fields {
 		if s, ok := resp[f].(string); ok && s != "" {
 			if errText != "" {
@@ -642,6 +640,51 @@ func ccToolResultText(resp map[string]any) (string, bool) {
 		return string(raw), isErr
 	}
 	return "", isErr
+}
+
+var ccResultTextFields = []string{
+	"content", "listing", "output", "body", "results", "memories",
+	"answers", "report", "outcome", "note", "notice", "summary",
+}
+
+// cliToolResultText is a tool result as a CLI child's model reads it: the
+// result's text, then every other field the tool set (read's next_offset and
+// truncated, bash's exit_code and raw_path) on a closing line. Vertex and
+// OpenRouter hand the model the whole result; a CLI takes one text, and the
+// text field alone drops the fields a model pages and branches on.
+func cliToolResultText(resp map[string]any) (string, bool) {
+	text, isErr := ccToolResultText(resp)
+	field := ""
+	for _, f := range ccResultTextFields {
+		if s, ok := resp[f].(string); ok && s != "" {
+			field = f
+			break
+		}
+	}
+	if field == "" {
+		return text, isErr
+	}
+	keys := make([]string, 0, len(resp))
+	for k := range resp {
+		if k != field && k != "error" && k != "is_error" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return text, isErr
+	}
+	slices.Sort(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		v := resp[k]
+		s, ok := v.(string)
+		if !ok {
+			b, _ := json.Marshal(v)
+			s = string(b)
+		}
+		parts[i] = k + ": " + s
+	}
+	return text + "\n\n[" + strings.Join(parts, ", ") + "]", isErr
 }
 
 // ctxCwd extracts a working directory from an ADK invocation context when one

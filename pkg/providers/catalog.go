@@ -149,6 +149,27 @@ var defaultClaudeCodeModels = []ModelInfo{
 // ClaudeCodeModelOptions are the catalog ids the picker shows for Claude Code.
 var ClaudeCodeModelOptions = CatalogModelIDs(ClaudeCodeProviderID)
 
+// defaultAntigravityModels are the model families a signed-in `agy` lists,
+// with the effort levels each offers (agy lists one id per level; ListModels
+// folds them). The live `agy models` listing is per account and wins; these
+// are the offline floor. Orchestrators take no effort.
+var defaultAntigravityModels = []ModelInfo{
+	{ID: "gemini-4-carbon", Name: "Gemini 4 Carbon", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "gemini-4-neon", Name: "Gemini 4 Neon", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high", "xhigh"}},
+	{ID: "gemini-4-argon", Name: "Gemini 4 Argon", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "gemini-4-hydrogen", Name: "Gemini 4 Hydrogen", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high", "xhigh"}},
+	{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "claude-opus-5-5", Name: "Claude Opus 5.5", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5", ContextWindow: 200_000, DefaultMaxTokens: 64_000, SupportsImages: true, ReasoningLevels: []string{"low", "medium", "high"}},
+	{ID: "gpt-oss-120b", Name: "GPT-OSS 120B", ContextWindow: 131_072, DefaultMaxTokens: 32_768, ReasoningLevels: []string{"medium"}},
+	{ID: "gemini-pro-orchestrator", Name: "Orchestrator (Carbon)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
+	{ID: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
+	{ID: "gemini-pro-orchestrator-argon", Name: "Orchestrator (Argon)", ContextWindow: AntigravityContextWindow, DefaultMaxTokens: MaxOutputTokensGemini, SupportsImages: true},
+}
+
+// AntigravityModelOptions are the catalog ids the picker shows for Antigravity.
+var AntigravityModelOptions = CatalogModelIDs(AntigravityProviderID)
+
 // NormalizeModelID trims provider prefixes ("vertex/", "publishers/google/models/", "models/")
 // to ensure model identifiers match registered catalog IDs.
 func NormalizeModelID(modelID string) string {
@@ -217,6 +238,8 @@ func CatalogModel(provider string, modelID string) (ModelInfo, bool) {
 		models = defaultVertexModels
 	case ClaudeCodeProviderID:
 		models = defaultClaudeCodeModels
+	case AntigravityProviderID:
+		models = defaultAntigravityModels
 	default:
 		return ModelInfo{}, false
 	}
@@ -236,6 +259,8 @@ func CatalogModelIDs(provider string) []string {
 		models = defaultOpenRouterModels
 	case ClaudeCodeProviderID:
 		models = defaultClaudeCodeModels
+	case AntigravityProviderID:
+		models = defaultAntigravityModels
 	default:
 		models = defaultVertexModels
 	}

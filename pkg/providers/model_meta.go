@@ -70,6 +70,15 @@ func ModelMetaFor(providerID, modelID string) (ModelMeta, bool) {
 			hit = true
 		}
 	}
+	if providerID == AntigravityProviderID {
+		if m, ok := cachedAntigravityMeta(modelID); ok {
+			if out.ContextWindow > 0 {
+				m.ContextWindow = 0
+			}
+			out.mergeProviderNative(m)
+			hit = true
+		}
+	}
 	if !hit {
 		return ModelMeta{}, false
 	}

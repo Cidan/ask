@@ -67,6 +67,11 @@ type ToolEnv struct {
 	// unknown (treated as capable, so the images are still attached).
 	SupportsImages func() bool
 
+	// OutputLimit is the most bytes one tool result should carry to the
+	// session's model (providers.ToolOutputLimit); 0 leaves the tools' own
+	// caps. read pages to it.
+	OutputLimit int
+
 	// ImageSink is the per-session handoff for images a tool produces (a
 	// render, an MCP image result) or opens (read of an image file). The
 	// ImageInjectionHook drains it before each model call and feeds the
@@ -202,6 +207,7 @@ func NewSubagentToolEnv(parent *ToolEnv, subagentID string) *ToolEnv {
 		Interaction:     parent.Interaction,
 		Files:           parent.Files,
 		Jobs:            parent.Jobs,
+		OutputLimit:     parent.OutputLimit,
 	}
 	env.Approve = parent.Approve
 	if env.Approve == nil {
@@ -256,6 +262,16 @@ func (env *ToolEnv) RecordSpend(source string, u providers.Usage) {
 		return
 	}
 	env.Emit(engine.SpendEvent{BaseEvent: engine.BaseEvent{TabID: env.TabID}, Source: source, Usage: u})
+}
+
+// readBudget is the most bytes of file content one read call returns:
+// MaxReadBytes, or the session model's OutputLimit when that is smaller. A
+// read decide makes feeds the decision model, which the limit does not bind.
+func (env *ToolEnv) readBudget(ctx context.Context) int {
+	if env != nil && env.OutputLimit > 0 && env.OutputLimit < MaxReadBytes && engine.InnerCallOf(ctx) == nil {
+		return env.OutputLimit
+	}
+	return MaxReadBytes
 }
 
 // AbsPath resolves a relative or absolute path against the session Cwd.

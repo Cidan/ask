@@ -183,3 +183,19 @@ func hasToolNamed(ts []tools.Tool, name string) bool {
 	}
 	return false
 }
+
+// TestSetupAgentSessionTools_OutputLimitFollowsTheProvider proves a tab's
+// tools page to the output limit of the provider the session runs on.
+func TestSetupAgentSessionTools_OutputLimitFollowsTheProvider(t *testing.T) {
+	for _, c := range []struct {
+		prov providers.Provider
+		want int
+	}{{providers.Antigravity{}, providers.AntigravityToolOutputLimit}, {providers.Vertex{}, 0}, {providers.ClaudeCode{}, 0}} {
+		env, _ := newTestToolEnv(t)
+		s := &agentSession{args: ProviderSessionArgs{Cwd: t.TempDir(), TabID: 1}, env: env, provider: c.prov}
+		setupAgentSessionTools(s, askConfig{})
+		if s.env.OutputLimit != c.want {
+			t.Errorf("%s: OutputLimit = %d, want %d", c.prov.ID(), s.env.OutputLimit, c.want)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/Cidan/ask/pkg/engine"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
 )
 
 type sampleToolResult struct {
@@ -118,6 +119,45 @@ func TestRunADKTool_DirectMapInvocation(t *testing.T) {
 	}
 	if res["content"] != "echo: bob" {
 		t.Errorf("expected content 'echo: bob', got %v", res["content"])
+	}
+}
+
+// TestCoreTools_ADKDispatchesTheOutermostFileToolWrapper packs every core
+// tool the way ADK does before a model call and checks the dispatch entry
+// for each file tool: ADK runs whatever ProcessRequest put in req.Tools, so
+// it must be the outermost wrapper, not the functiontool inside it.
+func TestCoreTools_ADKDispatchesTheOutermostFileToolWrapper(t *testing.T) {
+	env := NewToolEnv(t.TempDir(), 1, true, nil, nil)
+	core := withProjectContext(CoreTools(env, func() []Tool { return nil }, false), env.Cwd)
+	req := &model.LLMRequest{}
+	byName := map[string]Tool{}
+	for _, tl := range core {
+		byName[tl.Name()] = tl
+		rp, ok := tl.(interface {
+			ProcessRequest(agent.Context, *model.LLMRequest) error
+		})
+		if !ok {
+			continue
+		}
+		if err := rp.ProcessRequest(testAgentCtx(), req); err != nil {
+			t.Fatalf("%s: %v", tl.Name(), err)
+		}
+	}
+	for _, name := range []string{"read", "edit", "write", "glob", "grep", "ls"} {
+		if req.Tools[name] != byName[name] {
+			t.Errorf("%s dispatches to %T, not to its outermost wrapper %T", name, req.Tools[name], byName[name])
+		}
+	}
+	decls := map[string]int{}
+	for _, gt := range req.Config.Tools {
+		for _, d := range gt.FunctionDeclarations {
+			decls[d.Name]++
+		}
+	}
+	for name, n := range decls {
+		if n != 1 {
+			t.Errorf("%s is declared %d times", name, n)
+		}
 	}
 }
 
