@@ -79,8 +79,10 @@ type usageMsg struct {
 	model     string
 	costUSD   float64
 	costKnown bool
-	tabID     int
-	proc      *providerProc
+	// usage is the whole record, which a sub-agent's parent ledgers.
+	usage providers.Usage
+	tabID int
+	proc  *providerProc
 }
 
 // costMsg adds an out-of-band spend increment to the session cost
@@ -150,61 +152,30 @@ type todoUpdatedMsg struct {
 	proc  *providerProc
 }
 
-type subagentStartedMsg struct {
-	subagentID  string
-	agentType   string
+// bgTaskStartedMsg reports a background shell job: one bash started with
+// run_in_background, or a foreground command handed off when the user
+// wrote.
+type bgTaskStartedMsg struct {
+	jobID       string
 	description string
-	background  bool
+	command     string
 	tabID       int
 	proc        *providerProc
 }
 
-type subagentEndedMsg struct {
-	subagentID string
-	isError    bool
-	tabID      int
-	proc       *providerProc
-}
-
-type bgTaskStartedMsg struct {
-	taskID string
-	// toolUseID is the assistant message tool_use_id of the Task call
-	// that spawned this background worker, taken from the task_started
-	// stream event. Empty when the provider didn't include it. Stashed
-	// alongside taskID so a stop signal keyed by tool_use_id instead of
-	// task_id can still reap the entry.
-	toolUseID string
-	tabID     int
-	proc      *providerProc
-}
-
 type bgTaskEndedMsg struct {
-	taskID string
-	tabID  int
-	proc   *providerProc
+	jobID    string
+	exitCode int
+	tabID    int
+	proc     *providerProc
 }
 
-// hookSubagentStartMsg is delivered when a provider reports a
-// sub-agent start. It covers every Task-spawned sub-agent (foreground and
-// background); the bgTasks map is driven by the background-only
-// task_started stream event, so this message is observability-only
-// unless agent_id happens to equal a task_id we're already tracking.
-type hookSubagentStartMsg struct {
-	tabID     int
-	agentID   string
-	agentType string
-}
-
-// hookSubagentStopMsg is delivered when a provider reports a
-// sub-agent stop. We use it as an authoritative cleanup signal: agent_id is
-// matched against either the bgTasks key (task_id) or the per-entry
-// tool_use_id captured at task_started, plugging the case where
-// task_notification never arrives. For foreground sub-agents nothing
-// matches and the message is a no-op, which is fine.
-type hookSubagentStopMsg struct {
-	tabID     int
-	agentID   string
-	agentType string
+// bgTask is one live background shell job as the tab shows it.
+type bgTask struct {
+	id          string
+	description string
+	command     string
+	started     time.Time
 }
 
 // cancelWatchdogMsg fires some seconds after a cooperative cancel
@@ -380,9 +351,11 @@ type historyLoadedMsg struct {
 	transcript       []transcriptItem
 	// usage is the loaded session's stored accounting, when its provider
 	// records one.
-	usage  *sessionUsage
-	err    error
-	silent bool
+	usage *sessionUsage
+	// subagents is the sub-agents the loaded session started.
+	subagents []subagentRecord
+	err       error
+	silent    bool
 }
 
 type frameCache struct {
@@ -771,17 +744,16 @@ type model struct {
 	todos            []todoItem
 	taskListExpanded bool
 
-	// activeSubagents tracks currently running subagents in parallel (foreground and background).
-	// Keyed on subagentID; the value is the human-readable description.
-	activeSubagents map[string]string
+	// subagents is the tab's sub-agents in start order (subagent_view.go);
+	// viewingSubagent is the label of the one whose view the body shows,
+	// "" for the tab's own chat. subagentLink is set instead on a model
+	// that is itself a sub-agent's view.
+	subagents       []*subagentView
+	viewingSubagent string
+	subagentLink    *subagentLink
 
-	// bgTasks tracks live background workers (Agent tool calls launched
-	// with run_in_background=true). Keyed on task_id from the
-	// task_started stream event; the value is the optional tool_use_id
-	// of the Task call that spawned the worker, used as a fallback for
-	// the sub-agent stop reap path when a provider reports agent_id as
-	// the tool_use_id rather than the task_id.
-	bgTasks map[string]string
+	// bgTasks is the session's live background shell jobs, keyed by job id.
+	bgTasks map[string]bgTask
 
 	// lastUsageTokens is the latest context-window reading: the context
 	// the model held after the most recent call that carried real usage
@@ -856,6 +828,10 @@ type model struct {
 	// model and consulted by the screen handler before normal key
 	// dispatch so picker keys never bleed into the kanban behind it.
 	workflowPicker *workflowPickerState
+
+	// jobsPanel, when non-nil, is /jobs: the tab's sub-agents and
+	// background shell jobs (jobs_panel.go).
+	jobsPanel *jobsPanelState
 
 	// tabTitle is the short human-readable description of what this
 	// tab is doing, surfaced on the sidebar card.
@@ -1061,6 +1037,9 @@ type AppendHistoryMsg struct {
 }
 
 func (m model) busy() bool {
+	if m.subagentLink != nil {
+		return m.subagentLink.info.running()
+	}
 	if m.testBusy {
 		return true
 	}

@@ -370,5 +370,9 @@ func buildAgentSystemPrompt(args ProviderSessionArgs) string {
 	if args.Agent != nil {
 		opts.AgentInstructions = args.Agent.Prompt
 	}
-	return engine.BuildSystemPrompt(opts)
+	prompt := engine.BuildSystemPrompt(opts)
+	if args.Subagent != nil {
+		prompt += "\n\n" + fmt.Sprintf(subagentPromptSection, args.Subagent.label)
+	}
+	return prompt
 }

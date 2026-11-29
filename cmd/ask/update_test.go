@@ -350,7 +350,7 @@ func TestUpdate_ProviderExitedMsgResetsState(t *testing.T) {
 	m.proc = &providerProc{stderr: &stderrBuf{}}
 	m.streamCh = make(chan tea.Msg, 1)
 	m.testBusy = true
-	m.bgTasks = map[string]string{"a": ""}
+	m.bgTasks = map[string]bgTask{"a": {id: "a"}}
 	m.todos = []todoItem{{Content: "x"}}
 	m.worktreeName = "w1"
 	m2, _ := runUpdate(t, m, providerExitedMsg{proc: m.proc})
@@ -540,108 +540,43 @@ func TestUpdate_ProviderCwdMsgNonWorktreeLeavesEmpty(t *testing.T) {
 	}
 }
 
+// A background shell job reaches the tab with what the model said it does
+// and its command, through the engine event the bash tool emits, and
+// leaves when it exits.
 func TestUpdate_BgTaskStartedAndEnded(t *testing.T) {
 	m := newTestModel(t, newFakeProvider())
 	m.proc = &providerProc{}
-	m2, _ := runUpdate(t, m, bgTaskStartedMsg{taskID: "t1", toolUseID: "toolu_1", proc: m.proc})
-	if got, ok := m2.bgTasks["t1"]; !ok || got != "toolu_1" {
-		t.Fatalf("bgTasks[t1]=%q ok=%v want %q true", got, ok, "toolu_1")
+	started, ok := EngineEventToTeaMsg(engine.BgTaskStartedEvent{
+		JobID: "job-1", Description: "Run the dev server", Command: "npm run dev",
+	}).(bgTaskStartedMsg)
+	if !ok {
+		t.Fatal("BgTaskStartedEvent must map to bgTaskStartedMsg")
 	}
-	m3, _ := runUpdate(t, m2, bgTaskEndedMsg{taskID: "t1", proc: m2.proc})
-	if _, ok := m3.bgTasks["t1"]; ok {
-		t.Error("bgTasks should no longer contain t1")
+	started.proc = m.proc
+	m2, _ := runUpdate(t, m, started)
+	got, ok := m2.bgTasks["job-1"]
+	if !ok || got.description != "Run the dev server" || got.command != "npm run dev" || got.started.IsZero() {
+		t.Fatalf("bgTasks[job-1]=%+v ok=%v", got, ok)
 	}
-}
+	if label := m2.shellJobsChipLabel(); label != "[1 background shell job · Run the dev server]" {
+		t.Errorf("one job is named by its description: %q", label)
+	}
+	m2.bgTasks["job-2"] = bgTask{id: "job-2", command: "make watch"}
+	if label := m2.shellJobsChipLabel(); label != "[2 background shell jobs]" {
+		t.Errorf("several jobs are counted: %q", label)
+	}
 
-// When the SubagentStop hook's agent_id equals a tracked task_id, the
-// hook reaps that entry directly. Backstop for the case where
-// task_notification was dropped so the counter got stuck.
-func TestUpdate_HookSubagentStopReapsByTaskID(t *testing.T) {
-	m := newTestModel(t, newFakeProvider())
-	m.bgTasks = map[string]string{"task_a": "", "task_b": ""}
-	m2, _ := runUpdate(t, m, hookSubagentStopMsg{
-		tabID: m.id, agentID: "task_a", agentType: "general-purpose",
-	})
-	if _, ok := m2.bgTasks["task_a"]; ok {
-		t.Errorf("bgTasks should no longer contain task_a")
+	ended, ok := EngineEventToTeaMsg(engine.BgTaskEndedEvent{JobID: "job-1", ExitCode: 2}).(bgTaskEndedMsg)
+	if !ok || ended.exitCode != 2 {
+		t.Fatalf("BgTaskEndedEvent must map with its exit code: %+v", ended)
 	}
-	if _, ok := m2.bgTasks["task_b"]; !ok {
-		t.Errorf("bgTasks should still contain task_b (unrelated)")
+	ended.proc = m2.proc
+	m3, _ := runUpdate(t, m2, ended)
+	if _, ok := m3.bgTasks["job-1"]; ok {
+		t.Error("bgTasks should no longer contain job-1")
 	}
-}
-
-// claude's CLI uses different identifier namespaces for the
-// task_started stream event (task_id) and the SubagentStop hook
-// (agent_id). When agent_id matches the spawning Task call's
-// tool_use_id captured at task_started, the reap path must still find
-// and drop the corresponding bgTasks entry. Without this fallback the
-// background-worker chip stacks up and never decrements.
-func TestUpdate_HookSubagentStopReapsByToolUseID(t *testing.T) {
-	m := newTestModel(t, newFakeProvider())
-	m.bgTasks = map[string]string{"task_a": "toolu_a", "task_b": "toolu_b"}
-	m2, _ := runUpdate(t, m, hookSubagentStopMsg{
-		tabID: m.id, agentID: "toolu_a", agentType: "general-purpose",
-	})
-	if _, ok := m2.bgTasks["task_a"]; ok {
-		t.Errorf("bgTasks should no longer contain task_a (reaped via tool_use_id)")
-	}
-	if _, ok := m2.bgTasks["task_b"]; !ok {
-		t.Errorf("bgTasks should still contain task_b (unrelated)")
-	}
-}
-
-// A SubagentStop whose agent_id matches neither a task_id nor a
-// captured tool_use_id is a harmless no-op — covers foreground
-// sub-agents and id-namespace mismatches we haven't seen yet.
-func TestUpdate_HookSubagentStopUnknownIDIsNoOp(t *testing.T) {
-	m := newTestModel(t, newFakeProvider())
-	m.bgTasks = map[string]string{"task_a": "toolu_a"}
-	m2, _ := runUpdate(t, m, hookSubagentStopMsg{
-		tabID: m.id, agentID: "unrelated_fg_agent",
-	})
-	if len(m2.bgTasks) != 1 {
-		t.Errorf("bgTasks should be unchanged, got %d entries", len(m2.bgTasks))
-	}
-}
-
-// SubagentStop on a nil bgTasks map must not panic — this happens
-// routinely because killProc and providerExitedMsg set it to nil, and
-// a late hook can still arrive after those.
-func TestUpdate_HookSubagentStopOnNilMap(t *testing.T) {
-	m := newTestModel(t, newFakeProvider())
-	m.bgTasks = nil
-	m2, _ := runUpdate(t, m, hookSubagentStopMsg{tabID: m.id, agentID: "x"})
-	if m2.bgTasks != nil {
-		t.Errorf("nil bgTasks must remain nil, got %+v", m2.bgTasks)
-	}
-}
-
-// SubagentStop with an empty agent_id must not nuke an arbitrary
-// bgTasks entry whose toolUseID happens to also be empty (older CLIs
-// that don't include tool_use_id on task_started). reapBgTaskByAgentID
-// short-circuits on agentID=="" to keep the chip honest.
-func TestUpdate_HookSubagentStopEmptyAgentIDIsNoOp(t *testing.T) {
-	m := newTestModel(t, newFakeProvider())
-	m.bgTasks = map[string]string{"task_a": "", "task_b": ""}
-	m2, _ := runUpdate(t, m, hookSubagentStopMsg{tabID: m.id, agentID: ""})
-	if len(m2.bgTasks) != 2 {
-		t.Errorf("bgTasks should be unchanged, got %d entries", len(m2.bgTasks))
-	}
-}
-
-// SubagentStart is observability-only: it must NOT add to bgTasks,
-// otherwise foreground sub-agents would inflate the chip count.
-func TestUpdate_HookSubagentStartDoesNotMutateBgTasks(t *testing.T) {
-	m := newTestModel(t, newFakeProvider())
-	m.bgTasks = map[string]string{"existing": ""}
-	m2, _ := runUpdate(t, m, hookSubagentStartMsg{
-		tabID: m.id, agentID: "new_agent", agentType: "code-reviewer",
-	})
-	if _, ok := m2.bgTasks["new_agent"]; ok {
-		t.Errorf("SubagentStart must not add to bgTasks (over-counts foreground subagents)")
-	}
-	if len(m2.bgTasks) != 1 {
-		t.Errorf("bgTasks count changed, got %d entries", len(m2.bgTasks))
+	if label := m3.shellJobsChipLabel(); label != "[1 background shell job · make watch]" {
+		t.Errorf("a job without a description is named by its command: %q", label)
 	}
 }
 
@@ -696,44 +631,6 @@ func TestWorkflowTab_ActionTaskListToggle(t *testing.T) {
 	m3, _ := runUpdate(t, m2, tea.KeyPressMsg{Mod: tea.ModCtrl, Code: 'x'})
 	if m3.taskListExpanded {
 		t.Fatalf("expected taskListExpanded to be false after second Ctrl+X")
-	}
-}
-
-func TestUpdate_SubagentLifecycleEvents(t *testing.T) {
-	m := newTestModel(t, newFakeProvider())
-	m.proc = &providerProc{}
-
-	m2, _ := runUpdate(t, m, subagentStartedMsg{
-		subagentID:  "agent-1",
-		agentType:   "researcher",
-		description: "Scanning auth module",
-		proc:        m.proc,
-	})
-	if len(m2.activeSubagents) != 1 || m2.activeSubagents["agent-1"] != "Scanning auth module" {
-		t.Fatalf("expected activeSubagents to have agent-1, got %+v", m2.activeSubagents)
-	}
-
-	m3, _ := runUpdate(t, m2, subagentStartedMsg{
-		subagentID:  "agent-2",
-		agentType:   "researcher",
-		description: "Reading schema definitions",
-		proc:        m.proc,
-	})
-	if len(m3.activeSubagents) != 2 {
-		t.Fatalf("expected 2 active subagents, got %d", len(m3.activeSubagents))
-	}
-
-	m4, _ := runUpdate(t, m3, subagentEndedMsg{
-		subagentID: "agent-1",
-		proc:       m.proc,
-	})
-	if len(m4.activeSubagents) != 1 || m4.activeSubagents["agent-2"] != "Reading schema definitions" {
-		t.Fatalf("expected agent-1 removed, got %+v", m4.activeSubagents)
-	}
-
-	m5, _ := runUpdate(t, m4, turnCompleteMsg{proc: m.proc})
-	if m5.activeSubagents != nil {
-		t.Errorf("activeSubagents should be cleared on turnCompleteMsg, got %+v", m5.activeSubagents)
 	}
 }
 

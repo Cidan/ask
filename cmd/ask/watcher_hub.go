@@ -909,7 +909,7 @@ func (h *watcherHub) runSessionTarget(ctx context.Context, d watcher.Def, live *
 	// with reports the model never read. The session closes when the run
 	// ends, which would kill them, so the run waits for them and hands
 	// their reports to the model as one more turn.
-	var waiting []*tools.Job
+	var waiting []*subagent
 	var agentsDone <-chan struct{}
 	sawDone := false
 	for {
@@ -956,17 +956,19 @@ func (h *watcherHub) runSessionTarget(ctx context.Context, d watcher.Def, live *
 				if out.err != nil || ctx.Err() != nil {
 					return out
 				}
-				waiting = sess.env.Jobs.UndeliveredAgents()
+				if sess.subagents != nil {
+					waiting = sess.subagents.undelivered()
+				}
 				if len(waiting) == 0 {
 					return out
 				}
-				debugLog("watcher %s: turn ended with %d background agents outstanding", d.Name, len(waiting))
-				noun := "agents"
+				debugLog("watcher %s: turn ended with %d sub-agents outstanding", d.Name, len(waiting))
+				activity := fmt.Sprintf("awaiting %d sub-agents", len(waiting))
 				if len(waiting) == 1 {
-					noun = "agent"
+					activity = "awaiting 1 sub-agent"
 				}
-				h.setActivity(live, fmt.Sprintf("waiting for %d background %s", len(waiting), noun))
-				agentsDone = jobsDone(ctx, waiting)
+				h.setActivity(live, activity)
+				agentsDone = settledSignal(waiting, ctx.Done())
 			}
 		case <-agentsDone:
 			agentsDone = nil
@@ -974,49 +976,12 @@ func (h *watcherHub) runSessionTarget(ctx context.Context, d watcher.Def, live *
 				return out
 			}
 			sawDone = false
-			if err := sess.queueTurn(agentReportsTurn(waiting)); err != nil {
+			if err := sess.queueTurn(subagentReportsTurn(waiting)); err != nil {
 				out.err = err
 				return out
 			}
 		}
 	}
-}
-
-// jobsDone closes once every job has finished, or ctx is done.
-func jobsDone(ctx context.Context, jobs []*tools.Job) <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for _, j := range jobs {
-			select {
-			case <-j.DoneCh:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-	return done
-}
-
-// agentReportsTurn is the turn that hands finished background agents'
-// reports to the model, marking each delivered.
-func agentReportsTurn(jobs []*tools.Job) string {
-	var b strings.Builder
-	b.WriteString("The background agents you started have finished. Their reports follow; carry on with your instructions using them.\n")
-	for _, j := range jobs {
-		output, truncated, _, res := j.Snapshot()
-		status := "finished"
-		if res.ExitCode != 0 {
-			status = "failed"
-		}
-		body := tools.TruncateMiddle(strings.TrimSpace(output))
-		if truncated {
-			body += "\n(the report exceeded the in-memory cap; middle portions were dropped)"
-		}
-		fmt.Fprintf(&b, "\n<agent_report job=%q task=%q status=%q>\n%s\n</agent_report>\n", j.ID, j.Command, status, body)
-		j.MarkDelivered()
-	}
-	return strings.TrimRight(b.String(), "\n")
 }
 
 // runWorkflowTarget runs the watcher's workflow with the prompt as its

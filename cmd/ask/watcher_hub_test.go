@@ -604,7 +604,7 @@ func TestWatcherHub_WaitsForBackgroundAgents(t *testing.T) {
 		"---\nname: helper\ndescription: reviews one PR\ntools: read\n---\nYou are the helper.\n")
 
 	h.tick(time.Now())
-	waitFor(t, func() bool { return h.snapshot().status(wid(t, "prs")).Activity == "waiting for 1 background agent" })
+	waitFor(t, func() bool { return h.snapshot().status(wid(t, "prs")).Activity == "awaiting 1 sub-agent" })
 	if r, _ := h.snapshot().status(wid(t, "prs")).LatestRun(); r.Finished() {
 		t.Fatal("the run must not end while its background agent is out")
 	}
@@ -617,7 +617,7 @@ func TestWatcherHub_WaitsForBackgroundAgents(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !strings.Contains(finalRequest, `<agent_report job="job-1" task="agent helper: review #7" status="finished">`) {
+	if !strings.Contains(finalRequest, `<subagent_report label="review-7" status="finished">`+"\nHELPER_REPORT: #7 looks fine") {
 		t.Errorf("the report turn did not carry the agent's report:\n%s", finalRequest)
 	}
 }
@@ -660,7 +660,7 @@ func TestWatcherHub_StopWhileWaitingForAgents(t *testing.T) {
 		"---\nname: helper\ndescription: reviews one PR\ntools: read\n---\nYou are the helper.\n")
 
 	h.tick(time.Now())
-	waitFor(t, func() bool { return h.snapshot().status(wid(t, "prs")).Activity == "waiting for 1 background agent" })
+	waitFor(t, func() bool { return h.snapshot().status(wid(t, "prs")).Activity == "awaiting 1 sub-agent" })
 	if err := h.requestStop(wid(t, "prs")); err != nil {
 		t.Fatal(err)
 	}

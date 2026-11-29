@@ -466,47 +466,32 @@ func TestAgentShellEnv_DropsHerdrPaneVariables(t *testing.T) {
 	}
 }
 
-// A background sub-agent stays owed to the model until the model has its
-// output: read after it finished, killed by the model, or handed over.
-// Reading it while it runs does not count, and shell jobs are never owed.
-func TestJobManager_UndeliveredAgents(t *testing.T) {
+// Running lists the jobs that have not exited, in start order; one the model
+// killed is gone from it.
+func TestJobManager_Running(t *testing.T) {
 	env, _ := newTestToolEnv(t)
 	jobs := env.Jobs
-	jobs.Add("sleep 100", false, nil)
-	first := jobs.AddAgent("agent: one", nil)
-	second := jobs.AddAgent("agent reviewer: two", nil)
+	first := jobs.Add("sleep 100", false, nil)
+	second := jobs.Add("npm run dev", false, nil)
 	var third *Job
-	third = jobs.AddAgent("agent: three", func() { third.Finish(ShellResult{ExitCode: 1}) })
-	owed := func() string {
+	third = jobs.Add("make watch", false, func() { third.Finish(ShellResult{ExitCode: -1}) })
+	running := func() string {
 		var ids []string
-		for _, j := range jobs.UndeliveredAgents() {
+		for _, j := range jobs.Running() {
 			ids = append(ids, j.ID)
 		}
 		return strings.Join(ids, ",")
 	}
-	if got := owed(); got != "job-2,job-3,job-4" {
-		t.Fatalf("owed = %q, want the three agents in start order", got)
+	if got := running(); got != "job-1,job-2,job-3" {
+		t.Fatalf("running = %q, want all three in start order", got)
 	}
-
-	read := JobOutputTool(env)
-	runTool(t, read, JobOutputParams{JobID: first.ID})
-	if got := owed(); got != "job-2,job-3,job-4" {
-		t.Errorf("reading a running agent must not count as delivered: %q", got)
+	second.Finish(ShellResult{})
+	if got := running(); got != "job-1,job-3" {
+		t.Errorf("an exited job is not running: %q", got)
 	}
-	first.AppendOutput("report one")
-	first.Finish(ShellResult{ExitCode: 0})
-	runTool(t, read, JobOutputParams{JobID: first.ID})
-	if got := owed(); got != "job-3,job-4" {
-		t.Errorf("reading a finished agent delivers it: %q", got)
-	}
-
 	runTool(t, JobKillTool(env), JobKillParams{JobID: third.ID})
-	if got := owed(); got != "job-3" {
-		t.Errorf("an agent the model killed is not owed: %q", got)
-	}
-	second.MarkDelivered()
-	if got := owed(); got != "" {
-		t.Errorf("owed after the last delivery = %q", got)
+	if got := running(); got != first.ID {
+		t.Errorf("a killed job is not running: %q", got)
 	}
 }
 
@@ -655,8 +640,8 @@ func TestBashTool_NoticesForFileReadsAndSleeps(t *testing.T) {
 func TestJobOutput_SeveralJobs(t *testing.T) {
 	env, _ := newTestToolEnv(t)
 	tool := JobOutputTool(env)
-	slow := env.Jobs.AddAgent("agent: slow", nil)
-	fast := env.Jobs.AddAgent("agent: fast", nil)
+	slow := env.Jobs.Add("slow build", true, nil)
+	fast := env.Jobs.Add("fast build", true, nil)
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		fast.AppendOutput("fast report")
@@ -670,12 +655,9 @@ func TestJobOutput_SeveralJobs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first-done wait failed: %v", err)
 	}
-	if res.Status != "1 of 2 jobs exited" || !strings.Contains(res.Output, "==> "+fast.ID+" (agent: fast): exited with code 0 <==\nfast report") ||
-		!strings.Contains(res.Output, "==> "+slow.ID+" (agent: slow): still running <==") {
+	if res.Status != "1 of 2 jobs exited" || !strings.Contains(res.Output, "==> "+fast.ID+" (fast build): exited with code 0 <==\nfast report") ||
+		!strings.Contains(res.Output, "==> "+slow.ID+" (slow build): still running <==") {
 		t.Errorf("first: true returns as the first job ends, with both under headings: %+v", res)
-	}
-	if got := env.Jobs.UndeliveredAgents(); len(got) != 1 || got[0] != slow {
-		t.Errorf("only the finished agent is delivered: %v", got)
 	}
 
 	res, err = runTypedTool[JobOutputResult](t, tool, JobOutputParams{JobID: fast.ID, JobIDs: []string{slow.ID, fast.ID}, Wait: true})
@@ -684,9 +666,6 @@ func TestJobOutput_SeveralJobs(t *testing.T) {
 	}
 	if res.Status != "2 of 2 jobs exited" || strings.Count(res.Output, "==> ") != 2 || !strings.Contains(res.Output, "slow report") || res.Note != "" {
 		t.Errorf("a wait for all returns once both ended, each job once: %+v", res)
-	}
-	if got := env.Jobs.UndeliveredAgents(); len(got) != 0 {
-		t.Errorf("both agents are delivered: %v", got)
 	}
 
 	if _, err := runTypedTool[JobOutputResult](t, tool, JobOutputParams{}); err == nil {
@@ -754,19 +733,23 @@ func TestBashTool_YieldsToUserInput(t *testing.T) {
 	if out != "step 1\nstep 2\n" || jobRes.ExitCode != 3 {
 		t.Errorf("the job holds all the output and the exit code: %q %+v", out, jobRes)
 	}
-	var started, ended bool
+	var started, ended, ordered bool
 	for deadline := time.Now().Add(2 * time.Second); !ended && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		started, ended, ordered = false, false, false
 		for _, ev := range events() {
 			switch e := ev.(type) {
 			case engine.BgTaskStartedEvent:
-				started = started || (e.JobID == job.ID && e.Description == "build it")
+				started = started || (e.JobID == job.ID && e.Description == "build it" && e.Command != "")
 			case engine.BgTaskEndedEvent:
-				ended = ended || e.JobID == job.ID
+				if e.JobID == job.ID {
+					ended = true
+					ordered = started && e.ExitCode == 3
+				}
 			}
 		}
 	}
-	if !started || !ended {
-		t.Errorf("the handoff shows as a background job: started=%v ended=%v", started, ended)
+	if !started || !ended || !ordered {
+		t.Errorf("the handoff shows as a background job, started before it ends, with its exit code: started=%v ended=%v ordered=%v", started, ended, ordered)
 	}
 }
 

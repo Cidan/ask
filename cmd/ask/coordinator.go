@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	tea "charm.land/bubbletea/v2"
@@ -71,51 +72,74 @@ func (c *Coordinator) RemoveSession(tabID int) {
 
 // Dispatch sends a user turn to the tab's active session, starting it if needed.
 func (c *Coordinator) Dispatch(tabID int, p Provider, args ProviderSessionArgs, text string, attachments []pendingAttachment) error {
-	c.mu.Lock()
-	session := c.sessions[tabID]
+	session, proc, err := c.ensureSession(tabID, p, args)
+	if err != nil {
+		return err
+	}
 	if session == nil {
-		c.mu.Unlock()
-		// Create (or reuse) the worktree and repoint args.Cwd into it before
-		// the session starts, so the session's tools, prompt, and session
-		// store all run in the worktree. A no-op when worktree mode is off or
-		// the cwd is not a repo. This is provider-agnostic — it belongs here,
-		// not in a provider's StartSession.
-		prepared, worktreeName, err := prepareProviderSession(args, args.WorktreeName)
-		if err != nil {
-			return err
-		}
-		args = prepared
-		proc, _, err := p.StartSession(args)
-		if err != nil {
-			return err
-		}
-		if proc.payload != nil {
-			if s, ok := proc.payload.(*agentSession); ok {
-				session = s
-				c.mu.Lock()
-				c.sessions[tabID] = session
-				c.mu.Unlock()
-				// Surface the worktree cwd so the tab sets m.worktreeName and
-				// shows the [🌳 name] chip. Only when a worktree is in play.
-				if worktreeName != "" {
-					session.emit(providerCwdMsg{cwd: args.Cwd})
-				}
-			}
-		} else if proc != nil {
+		if proc != nil {
 			return p.Send(proc, text, attachments)
 		}
-	} else {
-		c.mu.Unlock()
+		return nil
 	}
+	var files []engine.FilePart
+	if len(attachments) > 0 {
+		files = attachmentFileParts(attachments)
+	}
+	return session.submit(text, files)
+}
 
-	if session != nil {
-		var files []engine.FilePart
-		if len(attachments) > 0 {
-			files = attachmentFileParts(attachments)
-		}
-		return session.submit(text, files)
+// EnsureSession returns the tab's active session, starting it without a turn
+// when there is none: a tab resumed from disk that has to reach its
+// sub-agents before its own first message.
+func (c *Coordinator) EnsureSession(tabID int, p Provider, args ProviderSessionArgs) (*agentSession, error) {
+	session, _, err := c.ensureSession(tabID, p, args)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if session == nil {
+		return nil, errors.New("the tab's provider runs no in-process session")
+	}
+	return session, nil
+}
+
+func (c *Coordinator) ensureSession(tabID int, p Provider, args ProviderSessionArgs) (*agentSession, *providerProc, error) {
+	c.mu.Lock()
+	session := c.sessions[tabID]
+	c.mu.Unlock()
+	if session != nil {
+		return session, nil, nil
+	}
+	// Create (or reuse) the worktree and repoint args.Cwd into it before
+	// the session starts, so the session's tools, prompt, and session
+	// store all run in the worktree. A no-op when worktree mode is off or
+	// the cwd is not a repo. This is provider-agnostic — it belongs here,
+	// not in a provider's StartSession.
+	prepared, worktreeName, err := prepareProviderSession(args, args.WorktreeName)
+	if err != nil {
+		return nil, nil, err
+	}
+	args = prepared
+	proc, _, err := p.StartSession(args)
+	if err != nil {
+		return nil, nil, err
+	}
+	if proc.payload == nil {
+		return nil, proc, nil
+	}
+	s, ok := proc.payload.(*agentSession)
+	if !ok {
+		return nil, nil, nil
+	}
+	c.mu.Lock()
+	c.sessions[tabID] = s
+	c.mu.Unlock()
+	// Surface the worktree cwd so the tab sets m.worktreeName and shows
+	// the [🌳 name] chip. Only when a worktree is in play.
+	if worktreeName != "" {
+		s.emit(providerCwdMsg{cwd: args.Cwd})
+	}
+	return s, nil, nil
 }
 
 // Cancel interrupts the in-flight turn for a tab's session.
@@ -223,6 +247,12 @@ func injectTabID(msg tea.Msg, tabID int) tea.Msg {
 		m.tabID = tabID
 		return m
 	case agentReportsMsg:
+		m.tabID = tabID
+		return m
+	case subagentMsg:
+		m.tabID = tabID
+		return m
+	case subagentNoteMsg:
 		m.tabID = tabID
 		return m
 	}

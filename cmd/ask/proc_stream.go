@@ -39,6 +39,7 @@ func loadHistoryCmd(tabID int, p Provider, sessionID, vsID string, silent bool) 
 		}
 		if err == nil {
 			msg.usage = loadUsageFor(p, sessionID)
+			msg.subagents = loadSubagentsFor(p, sessionID)
 		}
 		return msg
 	}

@@ -195,8 +195,23 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 				*a.tabs[a.active] = nm
 				return a, cmd
 			}
-			if idx := a.sidebarCardAt(m.Y); idx >= 0 {
+			if idx, label, more := a.sidebarEntryAt(m.Y); idx >= 0 {
+				if idx != a.active {
+					a.activeTab().closeSubagentView()
+				}
 				newA, _ := a.focusTab(idx)
+				t := newA.tabs[idx]
+				switch {
+				case label != "":
+					nm, cmd := t.openSubagent(label)
+					*t = nm
+					return newA, cmd
+				case more:
+					t.closeSubagentView()
+					*t = t.openJobsPanel()
+					return newA, nil
+				}
+				t.closeSubagentView()
 				return newA, nil
 			}
 			return a, nil
@@ -271,10 +286,6 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 	case historyLoadedMsg:
 		return a.dispatchByTabID(m.tabID, msg)
 	case virtualSessionMaterializedMsg:
-		return a.dispatchByTabID(m.tabID, msg)
-	case hookSubagentStartMsg:
-		return a.dispatchByTabID(m.tabID, msg)
-	case hookSubagentStopMsg:
 		return a.dispatchByTabID(m.tabID, msg)
 
 	case toastShowMsg:

@@ -210,7 +210,7 @@ func (m model) workflowTabHandleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, closeTabCmd(m.id)
 	}
 	if currentKeyMap().Matches(ActionTaskListToggle, msg) {
-		if len(m.todos) > 0 || len(m.activeSubagents) > 0 {
+		if len(m.todos) > 0 || len(m.runningSubagents()) > 0 {
 			m.taskListExpanded = !m.taskListExpanded
 			return m, nil
 		}

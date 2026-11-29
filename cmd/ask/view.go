@@ -6,7 +6,6 @@ import (
 	"image/color"
 	"math"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -781,6 +780,9 @@ func (m model) View() tea.View {
 	if debugOn {
 		defer debugTrace("View", time.Now())
 	}
+	if c := m.viewingChild(); c != nil && !m.modalOpen() {
+		return c.View()
+	}
 	var v tea.View
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
@@ -1235,6 +1237,9 @@ func (m model) viewAskBody() string {
 	if m.workflowPicker != nil {
 		return m.renderWorkflowPicker()
 	}
+	if m.jobsPanel != nil {
+		return m.renderJobsPanel()
+	}
 	var b strings.Builder
 	vs := time.Now()
 	b.WriteString(m.viewportWithScrollbar())
@@ -1293,25 +1298,25 @@ func (m model) inputAreaHeight() int {
 }
 
 func (m model) todoBlock() string {
-	if !m.busy() || (len(m.todos) == 0 && len(m.activeSubagents) == 0) {
+	// Sub-agents run on after the turn that started them, so they show
+	// whether the tab is busy or not; the todo list is the turn's own.
+	subs := m.runningSubagents()
+	if (len(m.todos) == 0 || !m.busy()) && len(subs) == 0 {
 		return ""
+	}
+	todos := m.todos
+	if !m.busy() {
+		todos = nil
 	}
 
 	hintKey := keyHintFor(ActionTaskListToggle)
-
-	// Collect subagents in deterministic sorted order.
-	subagentIDs := make([]string, 0, len(m.activeSubagents))
-	for id := range m.activeSubagents {
-		subagentIDs = append(subagentIDs, id)
-	}
-	sort.Strings(subagentIDs)
 
 	completedCount := 0
 	inProgressCount := 0
 	pendingCount := 0
 	var firstActive string
 
-	for _, t := range m.todos {
+	for _, t := range todos {
 		switch t.Status {
 		case "completed":
 			completedCount++
@@ -1329,11 +1334,11 @@ func (m model) todoBlock() string {
 		}
 	}
 
-	// Active subagents also count towards active tasks.
-	if firstActive == "" && len(subagentIDs) > 0 {
-		firstActive = "[agent] " + m.activeSubagents[subagentIDs[0]]
+	// Running sub-agents also count towards active tasks.
+	if firstActive == "" && len(subs) > 0 {
+		firstActive = "[agent] " + subagentRowText(subs[0])
 	}
-	remainingCount := (len(m.todos) - completedCount) + len(m.activeSubagents)
+	remainingCount := (len(todos) - completedCount) + len(subs)
 
 	// Collapsed View (Option B: Active-Task Headline)
 	if !m.taskListExpanded {
@@ -1404,15 +1409,14 @@ func (m model) todoBlock() string {
 		}
 	}
 
-	lines := make([]string, 0, 1+len(m.todos)+len(m.activeSubagents))
+	lines := make([]string, 0, 1+len(todos)+len(subs))
 	lines = append(lines, headerLine)
 
-	for _, t := range m.todos {
+	for _, t := range todos {
 		lines = append(lines, "  "+renderTodoLine(t))
 	}
-	for _, id := range subagentIDs {
-		desc := m.activeSubagents[id]
-		lines = append(lines, "  "+todoProgressStyle.Render("◐ [agent] "+desc))
+	for _, s := range subs {
+		lines = append(lines, "  "+todoProgressStyle.Render("◐ [agent] "+subagentRowText(s)))
 	}
 
 	return todoBoxStyle.Render(strings.Join(lines, "\n"))
@@ -1459,12 +1463,9 @@ func (m model) statusChipHeight() int {
 	return 1
 }
 
-// worktreeChip is the left-anchored status badge: worktree path plus a
-// count of live background agents (Task/Agent calls launched with
-// run_in_background=true). Returns "" when neither is active. Bash
-// background jobs are intentionally not counted here — their lifecycle
-// signals were not reliable enough to keep the count from drifting
-// upward and never recovering.
+// worktreeChip is the left-anchored status badge: the worktree path and
+// the session's live background shell jobs. Returns "" when neither is
+// active.
 func (m model) worktreeChip() string {
 	var parts []string
 	if m.worktreeName != "" {
@@ -1474,17 +1475,39 @@ func (m model) worktreeChip() string {
 		}
 		parts = append(parts, dimStyle.Render(label+"]"))
 	}
-	if n := len(m.bgTasks); n > 0 {
-		label := "agent"
-		if n != 1 {
-			label = "agents"
+	if label := m.subagentChipLabel(); label != "" {
+		parts = append([]string{todoProgressStyle.Render(label)}, parts...)
+	}
+	if label := m.shellJobsChipLabel(); label != "" {
+		parts = append(parts, dimStyle.Render(label))
+	}
+	if n := len(m.runningSubagents()); n > 0 {
+		label := fmt.Sprintf("[%d running sub-agents · /jobs]", n)
+		if n == 1 {
+			label = "[1 running sub-agent · /jobs]"
 		}
-		parts = append(parts, dimStyle.Render(fmt.Sprintf("[%d background %s active]", n, label)))
+		parts = append(parts, dimStyle.Render(label))
 	}
 	if len(parts) == 0 {
 		return ""
 	}
 	return strings.Join(parts, "  ")
+}
+
+// shellJobsChipLabel names the live background shell jobs: the one job's
+// description (its command when the call had none), or how many run.
+func (m model) shellJobsChipLabel() string {
+	switch n := len(m.bgTasks); n {
+	case 0:
+		return ""
+	case 1:
+		for _, t := range m.bgTasks {
+			return "[1 background shell job · " + clipText(nonEmpty(t.description, nonEmpty(t.command, t.id)), 48) + "]"
+		}
+	default:
+		return fmt.Sprintf("[%d background shell jobs]", n)
+	}
+	return ""
 }
 
 func (m model) pendingBlockHeight() int {
