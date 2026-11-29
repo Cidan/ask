@@ -152,6 +152,12 @@ func (p agentAPIProvider) StartSession(args ProviderSessionArgs) (*providerProc,
 	default:
 		session.sessionID = newUUIDv4()
 	}
+	if args.Subagent == nil {
+		session.subagents = newSubagentRegistry(session)
+		if args.SessionID != "" {
+			session.subagents.load()
+		}
+	}
 
 	// The archive sits next to the transcript, so a resumed session gets
 	// the history its earlier cuts kept and resumes from the same cut.
@@ -213,8 +219,6 @@ func setupAgentSessionTools(s *agentSession, cfg askConfig) {
 		agentRenderDesignTool(imageSink),
 		agentTodoReminderHook(env),
 		agentImageInjectionHook(imageSink, supportsImages),
-		agentTaskTool(env,
-			func() *agentSession { return s }),
 		agentSearchToolsTool(s.deferredTools),
 		agentInvokeToolTool(s.deferredTools, s.isCoreToolName, env),
 	}
@@ -242,20 +246,32 @@ func setupAgentSessionTools(s *agentSession, cfg askConfig) {
 	} else {
 		s.coreTools = wrapFileToolsWithMemory(s.coreTools, s.args.Cwd)
 	}
+	// A sub-agent reaches its parent and siblings but starts none of its
+	// own; a tab's coding agent starts and steers them.
+	switch {
+	case s.args.Subagent != nil:
+		s.coreTools = append(s.coreTools, subagentPeerTools(s)...)
+	case s.args.Agent == nil:
+		s.coreTools = append(s.coreTools, subagentParentTools(s)...)
+	}
 	s.coreTools = wrapContextAwareTools(s.coreTools, s.args.Cwd, discoverRules(s.args.Cwd))
 	env.Tools = tools.SessionTools{Core: func() []tools.Tool { return s.coreTools }, Registry: s.deferredTools}
 	s.deferredBase = agentLinearTools(env)
 	s.deferredBase = append(s.deferredBase, agentMemoryTools(env)...)
 	s.deferredBase = append(s.deferredBase, agentExtensionTools(env)...)
 	s.deferredBase = append(s.deferredBase, agentWatcherTools(env)...)
-	s.mcp = newMCPManager(s.args.TabID,
-		supportsImages,
-		imageSink,
-		s.refreshToolset,
-		func() { s.emit(engine.MCPStatusChangedEvent{BaseEvent: engine.BaseEvent{TabID: s.args.TabID}}) },
-		globalTUIInteractionHandler,
-	)
-	s.mcp.AttachAll(context.Background(), agentSessionMCPServers(s.args, cfg))
+	// A sub-agent calls its parent's MCP servers (deferredTools) rather
+	// than connecting its own.
+	if s.args.Subagent == nil {
+		s.mcp = newMCPManager(s.args.TabID,
+			supportsImages,
+			imageSink,
+			s.refreshToolset,
+			func() { s.emit(engine.MCPStatusChangedEvent{BaseEvent: engine.BaseEvent{TabID: s.args.TabID}}) },
+			globalTUIInteractionHandler,
+		)
+		s.mcp.AttachAll(context.Background(), agentSessionMCPServers(s.args, cfg))
+	}
 	s.refreshToolset()
 }
 

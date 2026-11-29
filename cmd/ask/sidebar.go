@@ -82,32 +82,59 @@ func (a app) bodyWidth() int {
 	return w
 }
 
+// sidebarCardRows is the rows the cards may use: below the header, above
+// the watcher block and the usage footer (when shown).
+func (a app) sidebarCardRows() int {
+	return a.height - sidebarHeaderHeight - a.sidebarWatcherFooterHeight() - a.sidebarUsageFooterHeight()
+}
+
+// sidebarCardHeightAt is tab i's card height: the fixed rows plus one per
+// sub-agent row it lists.
+func (a app) sidebarCardHeightAt(i int) int {
+	if i < 0 || i >= len(a.tabs) {
+		return sidebarCardHeight
+	}
+	rows, more := a.tabs[i].sidebarSubagentRows()
+	n := len(rows)
+	if more > 0 {
+		n++
+	}
+	return sidebarCardHeight + n
+}
+
+// sidebarCardsFitting is how many whole cards fit from card offset on; past
+// the last tab it counts cards of the fixed height.
+func (a app) sidebarCardsFitting(offset int) int {
+	rows := a.sidebarCardRows()
+	n, used := 0, 0
+	for i := offset; ; i++ {
+		h := a.sidebarCardHeightAt(i)
+		if used+h > rows {
+			break
+		}
+		used += h
+		n++
+	}
+	return max(n, 1)
+}
+
 // sidebarVisibleCards returns how many whole cards fit below the
 // header and above the watcher block and the usage footer (when shown).
 func (a app) sidebarVisibleCards() int {
-	rows := a.height - sidebarHeaderHeight - a.sidebarWatcherFooterHeight() - a.sidebarUsageFooterHeight()
-	if rows < sidebarCardHeight {
-		return 1
-	}
-	return rows / sidebarCardHeight
+	return a.sidebarCardsFitting(a.sidebarScrollOffset())
 }
 
-// sidebarScrollOffset keeps the active card inside the visible
-// window. Stateless on purpose — derived from a.active so the column
-// stays a pure projection (no view-local scroll state to drift).
+// sidebarScrollOffset keeps the active card inside the visible window:
+// the first card from which it still fits. Stateless on purpose — derived
+// from a.active so the column stays a pure projection (no view-local
+// scroll state to drift).
 func (a app) sidebarScrollOffset() int {
-	visible := a.sidebarVisibleCards()
-	if len(a.tabs) <= visible {
-		return 0
+	for off := 0; off < a.active; off++ {
+		if a.active < off+a.sidebarCardsFitting(off) {
+			return off
+		}
 	}
-	off := a.active - visible + 1
-	if off < 0 {
-		off = 0
-	}
-	if max := len(a.tabs) - visible; off > max {
-		off = max
-	}
-	return off
+	return max(a.active, 0)
 }
 
 // sidebarWatchersAt reports whether a screen row falls on the watcher
@@ -124,14 +151,162 @@ func (a app) sidebarWatchersAt(y int) bool {
 // sidebarCardAt maps a screen row (within the sidebar region) to the
 // tab index of the card rendered there, or -1 for chrome rows.
 func (a app) sidebarCardAt(y int) int {
-	if y < sidebarHeaderHeight || y >= a.height {
-		return -1
-	}
-	idx := a.sidebarScrollOffset() + (y-sidebarHeaderHeight)/sidebarCardHeight
-	if idx < 0 || idx >= len(a.tabs) {
-		return -1
-	}
+	idx, _, _ := a.sidebarEntryAt(y)
 	return idx
+}
+
+// sidebarEntryAt maps a screen row to the card drawn there and, on one of
+// its sub-agent rows, that sub-agent's label; more is the "+N more" row.
+func (a app) sidebarEntryAt(y int) (idx int, label string, more bool) {
+	if y < sidebarHeaderHeight || y >= a.height {
+		return -1, "", false
+	}
+	offset := a.sidebarScrollOffset()
+	top := sidebarHeaderHeight
+	for i := offset; i < offset+a.sidebarCardsFitting(offset) && i < len(a.tabs); i++ {
+		h := a.sidebarCardHeightAt(i)
+		if y < top+h {
+			rows, extra := a.tabs[i].sidebarSubagentRows()
+			r := y - top - (sidebarCardHeight - 1)
+			switch {
+			case r >= 0 && r < len(rows):
+				return i, rows[r].label, false
+			case r == len(rows) && extra > 0:
+				return i, "", true
+			}
+			return i, "", false
+		}
+		top += h
+	}
+	return -1, "", false
+}
+
+// sidebarMaxSubagentRows caps the sub-agent rows under one card.
+const sidebarMaxSubagentRows = 4
+
+// sidebarSubagentRows is what a tab's card lists of its sub-agents: every
+// one when they fit, else the running ones and then the latest to end, in
+// start order, with how many it left out (the /jobs panel lists them all).
+func (m *model) sidebarSubagentRows() ([]subagentInfo, int) {
+	if len(m.subagents) <= sidebarMaxSubagentRows {
+		out := make([]subagentInfo, 0, len(m.subagents))
+		for _, v := range m.subagents {
+			out = append(out, v.info)
+		}
+		return out, 0
+	}
+	keep := sidebarMaxSubagentRows - 1
+	picked := make([]bool, len(m.subagents))
+	for i, v := range m.subagents {
+		if keep > 0 && v.info.running() {
+			picked[i] = true
+			keep--
+		}
+	}
+	for keep > 0 {
+		best := -1
+		for i, v := range m.subagents {
+			if !picked[i] && (best < 0 || v.info.ended.After(m.subagents[best].info.ended)) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		picked[best] = true
+		keep--
+	}
+	var out []subagentInfo
+	for i, v := range m.subagents {
+		if picked[i] {
+			out = append(out, v.info)
+		}
+	}
+	return out, len(m.subagents) - len(out)
+}
+
+// sidebarSubagentLines renders a card's sub-agent rows: the state glyph,
+// the label, and what it is doing; ▸ marks the one whose view is open on the
+// active tab.
+func (m *model) sidebarSubagentLines(inner int, selected bool) []string {
+	rows, more := m.sidebarSubagentRows()
+	lines := make([]string, 0, len(rows)+1)
+	for _, r := range rows {
+		marker := "  › "
+		if selected && r.label == m.viewingSubagent {
+			marker = "  ▸ "
+		}
+		text := clipText(marker+subagentGlyph(r)+" "+subagentRowText(r), inner)
+		switch {
+		case selected && r.label == m.viewingSubagent:
+			lines = append(lines, selectedStyle.Render(text))
+		case r.state == subagentFailed:
+			lines = append(lines, errStyle.Render(text))
+		case r.running():
+			lines = append(lines, todoProgressStyle.Render(text))
+		default:
+			lines = append(lines, dimStyle.Render(text))
+		}
+	}
+	if more > 0 {
+		lines = append(lines, dimStyle.Render(clipText(fmt.Sprintf("  › %d more · open /jobs", more), inner)))
+	}
+	return lines
+}
+
+// sidebarEntry is one stop of the focused list's cursor: a tab's card, or
+// one of its sub-agent rows.
+type sidebarEntry struct {
+	tab   int
+	label string
+}
+
+func (a app) sidebarEntries() []sidebarEntry {
+	var out []sidebarEntry
+	for i, t := range a.tabs {
+		out = append(out, sidebarEntry{tab: i})
+		rows, _ := t.sidebarSubagentRows()
+		for _, r := range rows {
+			out = append(out, sidebarEntry{tab: i, label: r.label})
+		}
+	}
+	return out
+}
+
+// moveSidebarCursor moves the focused list's cursor by delta over cards and
+// sub-agent rows, wrapping: a card shows its tab's chat, a row that
+// sub-agent's view. Leaving a tab returns it to its own chat.
+func (a app) moveSidebarCursor(delta int) (tea.Model, tea.Cmd) {
+	entries := a.sidebarEntries()
+	if len(entries) == 0 {
+		return a, nil
+	}
+	cur := 0
+	want := sidebarEntry{tab: a.active, label: a.activeTab().viewingSubagent}
+	for i, e := range entries {
+		if e == want {
+			cur = i
+			break
+		}
+		if e.tab == a.active && e.label == "" {
+			cur = i
+		}
+	}
+	next := entries[(cur+delta+len(entries))%len(entries)]
+	if next.tab != a.active {
+		a.activeTab().closeSubagentView()
+		if na, ok := a.focusTab(next.tab); ok {
+			a = na
+		}
+	}
+	t := a.tabs[next.tab]
+	if next.label == "" {
+		t.closeSubagentView()
+		return a, nil
+	}
+	nm, cmd := t.openSubagent(next.label)
+	*t = nm
+	return a, cmd
 }
 
 // renderSidebar produces the full-height column: exactly a.height
@@ -231,7 +406,9 @@ func (a app) sidebarCardLines(i, inner int) []string {
 	activity, activityStyle := t.sidebarActivity()
 	activityLine := activityStyle.Render(clipText("  "+activity, inner))
 
-	return []string{titleLine, meta, cost, activityLine, ""}
+	lines := []string{titleLine, meta, cost, activityLine}
+	lines = append(lines, t.sidebarSubagentLines(inner, selected)...)
+	return append(lines, "")
 }
 
 // sidebarTitle is the card headline: the generated/seeded tab title
@@ -344,14 +521,6 @@ func (m *model) sidebarActivity() (string, lipgloss.Style) {
 		return "⚠ waiting for your input", warnStyle
 	}
 	if m.busy() {
-		if n := len(m.activeSubagents); n > 0 {
-			if n == 1 {
-				for _, desc := range m.activeSubagents {
-					return "▸ [agent] " + desc, todoProgressStyle
-				}
-			}
-			return fmt.Sprintf("⟳ %d subagents running…", n), todoProgressStyle
-		}
 		for _, t := range m.todos {
 			if t.Status == "in_progress" {
 				return "▸ " + nonEmpty(t.ActiveForm, t.Content), todoProgressStyle
@@ -361,6 +530,12 @@ func (m *model) sidebarActivity() (string, lipgloss.Style) {
 			return m.status, dimStyle
 		}
 		return "working…", dimStyle
+	}
+	switch n := len(m.runningSubagents()); {
+	case n == 1:
+		return "⟳ 1 running sub-agent", todoProgressStyle
+	case n > 1:
+		return fmt.Sprintf("⟳ %d running sub-agents", n), todoProgressStyle
 	}
 	return "idle", dimStyle
 }
@@ -420,10 +595,10 @@ func (a app) handleSidebarKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 		a.sidebarFocus = false
 		return a, nil, true
 	case msg.Mod == 0 && (msg.Code == tea.KeyUp || msg.Code == 'k'):
-		nm, cmd := a.switchTab(a.active - 1)
+		nm, cmd := a.moveSidebarCursor(-1)
 		return nm, cmd, true
 	case msg.Mod == 0 && (msg.Code == tea.KeyDown || msg.Code == 'j'):
-		nm, cmd := a.switchTab(a.active + 1)
+		nm, cmd := a.moveSidebarCursor(1)
 		return nm, cmd, true
 	case km.Matches(ActionTabClose, msg):
 		nm, cmd := a.closeTab(a.activeTab().id)

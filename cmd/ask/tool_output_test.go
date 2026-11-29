@@ -432,8 +432,9 @@ func TestTodoBlock_RendersActiveSubagents(t *testing.T) {
 		todos: []todoItem{
 			{Content: "Implement feature", Status: "in_progress"},
 		},
-		activeSubagents: map[string]string{
-			"sub-1": "Researching endpoints",
+		subagents: []*subagentView{
+			{info: subagentInfo{label: "api", state: subagentRunning, activity: "Researching endpoints"}},
+			{info: subagentInfo{label: "done", state: subagentFinished}},
 		},
 		taskListExpanded: true,
 	}
@@ -441,11 +442,16 @@ func TestTodoBlock_RendersActiveSubagents(t *testing.T) {
 	if !strings.Contains(out, "Implement feature") {
 		t.Errorf("todo block missing main todo: %q", out)
 	}
-	if !strings.Contains(out, "[agent] Researching endpoints") {
-		t.Errorf("todo block missing active subagent: %q", out)
+	if !strings.Contains(out, "[agent] api · Researching endpoints") || strings.Contains(out, "[agent] done") {
+		t.Errorf("todo block lists the running sub-agent only: %q", out)
 	}
 	if h := m.todoBlockHeight(); h <= 0 {
 		t.Errorf("expected positive todo block height, got %d", h)
+	}
+	// A sub-agent runs on after the turn that started it.
+	m.testBusy = false
+	if out := m.todoBlock(); !strings.Contains(out, "api · Researching endpoints") || strings.Contains(out, "Implement feature") {
+		t.Errorf("an idle tab still shows its running sub-agent, without the turn's todos: %q", out)
 	}
 }
 

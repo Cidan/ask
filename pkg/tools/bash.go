@@ -205,21 +205,16 @@ func streamShellOutput(r *os.File, out chan<- string, wg *sync.WaitGroup) {
 	}
 }
 
-// Job represents one background shell command, or one background sub-agent
-// (Agent) whose output is its final report.
+// Job represents one background shell command.
 type Job struct {
 	ID      string
 	Command string
-	Agent   bool
 
 	Mu        sync.Mutex
 	Buf       strings.Builder
 	Truncated bool
 	Done      bool
 	Result    ShellResult
-	// Delivered records that the model has the job's final output: it read
-	// it with job_output, killed the job itself, or was handed it.
-	Delivered bool
 
 	DisableSavings  bool
 	SavingsRecorded bool
@@ -266,22 +261,12 @@ func NewJobManager() *JobManager {
 }
 
 func (m *JobManager) Add(command string, disableSavings bool, kill func()) *Job {
-	return m.add(command, disableSavings, false, kill)
-}
-
-// AddAgent tracks a background sub-agent; label names it in job listings.
-func (m *JobManager) AddAgent(label string, kill func()) *Job {
-	return m.add(label, true, true, kill)
-}
-
-func (m *JobManager) add(command string, disableSavings, agent bool, kill func()) *Job {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.seq++
 	job := &Job{
 		ID:             fmt.Sprintf("job-%d", m.seq),
 		Command:        command,
-		Agent:          agent,
 		DisableSavings: disableSavings,
 		Kill:           kill,
 		DoneCh:         make(chan struct{}),
@@ -291,36 +276,25 @@ func (m *JobManager) add(command string, disableSavings, agent bool, kill func()
 	return job
 }
 
-// UndeliveredAgents returns the background sub-agents whose report the
-// model does not have yet — still running, or finished but never read —
-// oldest first.
-func (m *JobManager) UndeliveredAgents() []*Job {
+// Running returns the jobs that have not exited, oldest first.
+func (m *JobManager) Running() []*Job {
 	m.mu.Lock()
-	var out []*Job
+	out := make([]*Job, 0, len(m.jobs))
 	for _, j := range m.jobs {
-		if j.Agent {
-			out = append(out, j)
-		}
+		out = append(out, j)
 	}
 	m.mu.Unlock()
 	kept := out[:0]
 	for _, j := range out {
 		j.Mu.Lock()
-		delivered := j.Delivered
+		done := j.Done
 		j.Mu.Unlock()
-		if !delivered {
+		if !done {
 			kept = append(kept, j)
 		}
 	}
 	sort.Slice(kept, func(a, b int) bool { return kept[a].seq < kept[b].seq })
 	return kept
-}
-
-// MarkDelivered records that the model has the job's output.
-func (j *Job) MarkDelivered() {
-	j.Mu.Lock()
-	j.Delivered = true
-	j.Mu.Unlock()
 }
 
 func (m *JobManager) Get(id string) *Job {
@@ -431,26 +405,29 @@ func BashTool(env *ToolEnv) Tool {
 
 			if p.RunInBackground {
 				job := env.Jobs.Add(command, p.DisableTokenSavings, handle.Kill)
-				go func() {
-					for chunk := range handle.Output {
-						job.AppendOutput(chunk)
-					}
-					job.Finish(<-handle.Done)
-					unregisterSudo()
-					if env.Emit != nil {
-						env.Emit(engine.BgTaskEndedEvent{
-							BaseEvent: engine.BaseEvent{TabID: env.TabID},
-							JobID:     job.ID,
-						})
-					}
-				}()
 				if env.Emit != nil {
 					env.Emit(engine.BgTaskStartedEvent{
 						BaseEvent:   engine.BaseEvent{TabID: env.TabID},
 						JobID:       job.ID,
 						Description: p.Description,
+						Command:     command,
 					})
 				}
+				go func() {
+					for chunk := range handle.Output {
+						job.AppendOutput(chunk)
+					}
+					res := <-handle.Done
+					job.Finish(res)
+					unregisterSudo()
+					if env.Emit != nil {
+						env.Emit(engine.BgTaskEndedEvent{
+							BaseEvent: engine.BaseEvent{TabID: env.TabID},
+							JobID:     job.ID,
+							ExitCode:  res.ExitCode,
+						})
+					}
+				}()
 				return BashResult{JobID: job.ID, Output: "started background job " + job.ID + "; wait for it with job_output (wait: true, until: a regexp) and stop it with job_kill"}, nil
 			}
 			detached := false
@@ -523,14 +500,15 @@ func BashTool(env *ToolEnv) Tool {
 						job.Truncated = true
 						job.Mu.Unlock()
 					}
-					go finishDetachedShell(env, job, handle, unregisterSudo, time.Until(deadline), timeout)
 					if env.Emit != nil {
 						env.Emit(engine.BgTaskStartedEvent{
 							BaseEvent:   engine.BaseEvent{TabID: env.TabID},
 							JobID:       job.ID,
 							Description: p.Description,
+							Command:     command,
 						})
 					}
+					go finishDetachedShell(env, job, handle, unregisterSudo, time.Until(deadline), timeout)
 					partial := buf.String()
 					if !p.DisableTokenSavings {
 						partial, _ = ApplyBashFilter(command, partial, -1)
@@ -572,11 +550,13 @@ func finishDetachedShell(env *ToolEnv, job *Job, handle *ShellHandle, unregister
 			out = nil
 		}
 	}
-	job.Finish(<-handle.Done)
+	res := <-handle.Done
+	job.Finish(res)
 	if env.Emit != nil {
 		env.Emit(engine.BgTaskEndedEvent{
 			BaseEvent: engine.BaseEvent{TabID: env.TabID},
 			JobID:     job.ID,
+			ExitCode:  res.ExitCode,
 		})
 	}
 }
@@ -611,7 +591,7 @@ func bashResponse(output string, rawTruncated bool, res ShellResult) BashResult 
 	return BashResult{Output: body, ExitCode: res.ExitCode, Truncated: rawTruncated}
 }
 
-const JobOutputToolDescription = `Read the output of background jobs: bash commands started with run_in_background, or background sub-agents. Name one job with job_id or several with job_ids. Set wait to block until the jobs exit (all of them, or the first one with first: true), their output matches the until regexp, or timeout seconds pass (default 600, max 3600), whichever comes first; a message from the user also ends the wait. One waiting call replaces any number of polls, so never wait on a job, a build, CI, a deploy, or a remote machine with bash sleep or by calling job_output again and again, and wait on several jobs in one call rather than one after another. To wait on something that is not a job, start a bash loop that checks for it with run_in_background and wait on that job here.`
+const JobOutputToolDescription = `Read the output of background jobs: bash commands started with run_in_background, or handed off when the user wrote (sub-agents are not jobs: agent_status reads them). Name one job with job_id or several with job_ids. Set wait to block until the jobs exit (all of them, or the first one with first: true), their output matches the until regexp, or timeout seconds pass (default 600, max 3600), whichever comes first; a message from the user also ends the wait. One waiting call replaces any number of polls, so never wait on a job, a build, CI, a deploy, or a remote machine with bash sleep or by calling job_output again and again, and wait on several jobs in one call rather than one after another. To wait on something that is not a job, start a bash loop that checks for it with run_in_background and wait on that job here.`
 
 type JobOutputParams struct {
 	JobID       string   `json:"job_id,omitempty" jsonschema:"the job id returned when the background command started"`
@@ -724,9 +704,8 @@ type jobReport struct {
 	rawLines int
 }
 
-// reportJob reads job's output through the bash filter, marks a finished
-// job delivered, and spills a finished job's raw output when filtering lost
-// some of it.
+// reportJob reads job's output through the bash filter, and spills a
+// finished job's raw output when filtering lost some of it.
 func reportJob(job *Job) jobReport {
 	output, truncated, done, res := job.Snapshot()
 	rawOutput := output
@@ -763,7 +742,6 @@ func reportJob(job *Job) jobReport {
 		if res.Err != nil {
 			r.status = "failed: " + res.Err.Error()
 		}
-		job.MarkDelivered()
 	}
 	if strings.TrimSpace(body) == "" {
 		body = "(no output yet)"
@@ -874,9 +852,6 @@ func JobKillTool(env *ToolEnv) Tool {
 			if job == nil {
 				return JobKillResult{}, errors.New("no such job: " + p.JobID)
 			}
-			// The model chose to end it: whatever it would have reported is
-			// not wanted.
-			job.MarkDelivered()
 			_, _, done, res := job.Snapshot()
 			if done {
 				return JobKillResult{JobID: p.JobID, ExitCode: res.ExitCode}, nil

@@ -45,9 +45,13 @@ Related: `.claude/rules/tools.md`, `.claude/rules/providers.md`,
   `SteerSignal` hands out a channel closed once input is queued for the
   running turn (replaced when `Take` takes it; nil when no turn takes
   input). The TUI sets its gate as `ToolEnv.Steering`, so a `job_output`
-  wait ends, and a foreground `bash` command or sub-agent becomes a
-  background job, the moment the user writes, and the next call takes
-  the message.
+  wait ends, and a foreground `bash` command becomes a background job
+  (a foreground sub-agent goes on in the background), the moment the
+  user writes, and the next call takes the message. `Inject` queues for
+  the next model call the way `Steer` does without firing that signal
+  (`signaled` records whether `steered` was closed, so `Take` replaces
+  only a fired channel): the TUI uses it for a sub-agent's message to
+  its parent, which must not hand the parent's foreground work off.
 - Closing a turn (`closeTurn`): every turn ends with
   `providers.CloseTurn(llm)`; one that stopped before finishing
   (interrupted or failed) also gets `CloseInterruptedCalls`, which answers

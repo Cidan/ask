@@ -325,7 +325,7 @@ func TestDecideCalls_NoModelRunsNothing(t *testing.T) {
 }
 
 func TestDecideRefused(t *testing.T) {
-	for _, name := range []string{"write", "edit", "task", "decide", "invoke_tool", "todos", "workflow_create", "watcher_run", "plugin_install", "memory_index", "linear_create_issue", "end_turn"} {
+	for _, name := range []string{"write", "edit", "task", "agent_send", "agent_status", "agent_stop", "decide", "invoke_tool", "todos", "workflow_create", "watcher_run", "plugin_install", "memory_index", "linear_create_issue", "end_turn"} {
 		if !decideRefused(name) {
 			t.Errorf("%s must be refused", name)
 		}

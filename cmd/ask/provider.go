@@ -219,6 +219,11 @@ type ProviderSessionArgs struct {
 	// Agent, when set, runs the session as that named agent: its prompt,
 	// its name, and its tool grants in place of ask's coding agent.
 	Agent *subagentDef
+	// Subagent, when set, makes the session that sub-agent of its parent
+	// session (subagents.go): everything it emits goes to the sub-agent,
+	// it borrows the parent's MCP servers, and it gets the sub-agent tools
+	// in place of task.
+	Subagent *subagent
 }
 
 // providerProc is an opaque subprocess handle. The UI uses it as an
@@ -241,9 +246,14 @@ type providerProc struct {
 // or hook-induced premature stop distinguishable from a clean end_turn;
 // without them a workflow step could advance while the model still
 // believed work remained.
+//
+// Final is the text of the turn's last model message alone, where Result
+// joins every message of the turn: a sub-agent's report is Final, so what
+// it wrote between tool calls never reaches its parent.
 type providerResult struct {
 	IsError           bool
 	Result            string
+	Final             string
 	SessionID         string
 	Subtype           string
 	StopReason        string
@@ -375,6 +385,7 @@ var appBuiltinSlashCmds = []slashCmd{
 	{"/config", "configure ask"},
 	{"/workflows", "edit workflow pipelines"},
 	{"/watchers", "see what your watchers are doing"},
+	{"/jobs", "show sub-agents and background shell jobs for this tab"},
 	{"/skills", "browse skills, agents, and marketplaces"},
 	{"/savings", "show bash output token savings"},
 	{"/memory", "browse and tune long-term memory"},

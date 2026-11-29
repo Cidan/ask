@@ -4,50 +4,127 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	adkagent "google.golang.org/adk/v2/agent"
 
-	"github.com/Cidan/ask/pkg/engine"
 	"github.com/Cidan/ask/pkg/providers"
 	"github.com/Cidan/ask/pkg/tools"
-	"github.com/google/uuid"
 )
 
-const agentTaskToolDescription = `Launch a sub-agent with its own context window and collect its final report.
+const agentTaskToolDescription = `Start a sub-agent: a session of its own, with its own context window, that works on the task you give it and reports back. It gets a label (from 'label', else your description) that names it in agent_send, agent_status, and agent_stop, and in the user's sidebar, where the user can watch it work and write to it.
 
 Without 'agent', a sub-agent runs on the current model with full access to the codebase (read, edit, search, bash, fetch, web search, MCPs) — delegate research, multi-file investigation, well-scoped implementation, and running builds or test suites to it, and launch several in parallel in a single turn whenever the pieces are independent. With 'agent', the named definition from <available_agents> runs instead: its own instructions, its own tool grants, and possibly a different model or provider entirely.
 
 Write the 'prompt' as a complete, self-contained brief: the sub-agent cannot see this conversation, so give it the goal, the files or areas to look at, the constraints and conventions to honor, and exactly what to report back (with file_path:line_number evidence).
 
-Set run_in_background:true to keep working while it runs — the call returns a job id immediately; collect the report with one job_output call (wait: true; several agents at once with job_ids) and stop it with job_kill. If you end your turn without collecting them, the reports of every background agent you started arrive in a new turn of their own once the last one finishes, so there is no need to stay in the turn just to wait. When the user writes while a foreground sub-agent runs, it keeps running as a background job and this call returns its job id, so you can answer first. The sub-agent's final message is returned verbatim as data.`
+By default the call blocks until the sub-agent reports and returns the report. Set run_in_background:true to keep working while it runs: the call returns its label at once, and its report arrives on its own — in a new turn of its own once you end yours, so there is no need to stay in the turn just to wait — or collect it inside the turn with agent_status (labels, wait: true). When the user writes while a foreground sub-agent runs, the call returns with the sub-agent still running, so you can answer first. A sub-agent keeps its session after it reports: agent_send gives it a follow-up or a correction, running or not, and it answers with a new report. It can message you and the other sub-agents the same way.`
 
-const agentTaskYieldNote = "the user sent a message, which arrives with this result; the %[1]s is still running as %[2]s. Answer the user, then collect its report with job_output (job_id %[2]s, wait: true), or stop it with job_kill if that is what the user wants. If you end your turn instead, the report arrives on its own when it finishes."
+const agentTaskYieldNote = "the user sent a message, which arrives with this result; sub-agent %[1]s is still running. Answer the user, then collect its report with agent_status (labels [%[1]q], wait: true), or stop it with agent_stop if that is what the user wants. If you end your turn instead, the report arrives on its own when it finishes."
 
-const agentTaskSystemPrompt = `You are a research sub-agent inside a coding tool. You have access to the full toolset to investigate the codebase, read and edit files, search, and run commands as needed.
+const agentSendToolDescription = `Send a message to one of your sub-agents, by its label: a correction, something you learned, a narrower scope, or a follow-up about its report. A running sub-agent reads it at its next step and folds it into its report; one that finished picks it up as a new run, with its earlier work in context, and sends a new report. The call returns once the message is delivered; the answer arrives as a report like any other (agent_status with wait: true collects it inside the turn).`
 
-Investigate the task you are given thoroughly: search broadly, read the relevant files, and chase cross-references until you can answer with confidence. Your final message is returned verbatim to the calling agent as data, so make it a complete, self-contained report: state the answer first, then the supporting evidence as file_path:line_number references. Report honestly when something cannot be found.`
+const agentStatusToolDescription = `List or inspect your sub-agents. With no labels it lists every one: state (running, finished, failed, stopped, interrupted), how long its latest run has taken and how many tool calls that run made, and what it is doing now. With labels it shows each in detail, with its latest report once it has one — which counts as delivered, so that report does not arrive again on its own; a stopped or interrupted run has no report, and shows its last output instead. Set wait to block until the named sub-agents (every running one when none is named) finish, or timeout seconds pass (default 600, max 3600), and return their reports; a message from the user or from a sub-agent also ends the wait. One waiting call replaces any number of polls.`
 
-const agentSubagentPromptTail = `
+const agentStopToolDescription = `Stop a running sub-agent that is stuck, off task, or no longer needed. A stopped sub-agent sends no report; it keeps its session, so agent_send can resume it later with its work in context. To redirect one rather than stop it, use agent_send.`
 
-Your final message is returned verbatim to the calling agent as data — make it a complete, self-contained report.`
+const agentPeerSendToolDescription = `Send a message to the agent that started you (label "parent") or to another sub-agent of the same parent (by label; agent_status lists them). Use it for what the recipient needs before your report reaches it — a question that blocks you, a finding another sub-agent's work depends on — not for progress updates: your final message reaches the parent as your report anyway. The call returns once the message is delivered.`
+
+const agentPeerStatusToolDescription = `List the other sub-agents of the agent that started you: each one's label, task, state, and what it is doing now.`
+
+// subagentPromptSection closes a sub-agent session's system prompt; %s is
+// its label.
+const subagentPromptSection = `# Sub-agent
+
+You are the sub-agent %q, started by another agent — the parent agent — to carry out the task in your first message. You are not in a conversation with the user: the parent agent reads your work.
+
+- Each time you finish working (end your turn), your final message is returned verbatim to the parent agent as your report. Only that message is: what you write before it, between tool calls, never reaches the parent, so put everything the parent needs in it. Make it complete and self-contained: the answer first, then the evidence as file_path:line_number references. Report honestly what you could not do or find.
+- You keep your session between runs. Later messages arrive as new turns, or mid-turn while you work:
+  - "Message from the parent agent:" — a follow-up, a correction, or a question from the agent that started you.
+  - "Message from sub-agent <label>:" — another sub-agent of the same parent.
+  - "Message from the user (sent to you directly):" — the human user, who can watch your work and write to you. Answer it in your work and your report; the parent agent is told the user wrote to you.
+- agent_send messages the parent agent (label "parent") or another sub-agent by label; agent_status lists the others. Use them for what the recipient needs now (a question that blocks you, a finding another sub-agent's work depends on), not for progress updates.
+- You cannot start sub-agents of your own: there is no task tool here, so ignore any instruction to delegate through it and do the work yourself.`
 
 type agentTaskParams struct {
 	Prompt          string `json:"prompt" description:"the self-contained task for the sub-agent, including everything it needs to know"`
-	Agent           string `json:"agent,omitempty" description:"named agent definition to run (see <available_agents>); empty runs a research sub-agent with the standard tool set on the current model"`
-	RunInBackground bool   `json:"run_in_background,omitempty" description:"run the sub-agent as a background job and return its job id immediately; collect the report with job_output (wait: true), or end your turn and it arrives when done"`
+	Agent           string `json:"agent,omitempty" description:"named agent definition to run (see <available_agents>); empty runs a sub-agent with the standard tool set on the current model"`
+	Label           string `json:"label,omitempty" description:"a short name for the sub-agent's scope, like auth-review or db-layer; the result returns the label to address it by (made unique)"`
+	RunInBackground bool   `json:"run_in_background,omitempty" description:"return the sub-agent's label at once instead of waiting for its report; the report arrives on its own, or collect it with agent_status (wait: true)"`
 	Description     string `json:"description" description:"one short human-readable phrase (under 10 words) telling the user what this sub-agent is doing"`
 }
 
 // agentTaskResult is the task tool's response.
 type agentTaskResult struct {
-	Report string `json:"report,omitempty" jsonschema:"the sub-agent's self-contained final report"`
-	JobID  string `json:"job_id,omitempty" jsonschema:"set when the sub-agent runs in the background"`
+	Report string `json:"report,omitempty" jsonschema:"the sub-agent's self-contained report, or what to do while it runs in the background"`
+	Label  string `json:"label" jsonschema:"the sub-agent's label, for agent_send, agent_status, and agent_stop"`
+	Status string `json:"status" jsonschema:"running, finished, failed, or stopped"`
 	Agent  string `json:"agent,omitempty" jsonschema:"which agent definition ran"`
 }
 
-func agentTaskTool(env *agentToolEnv, getSession func() *agentSession) tools.Tool {
+type agentSendParams struct {
+	Label       string `json:"label" jsonschema:"the sub-agent to send to, by label"`
+	Message     string `json:"message" jsonschema:"the message to deliver"`
+	Description string `json:"description" jsonschema:"one short human-readable phrase (under 10 words) telling the user what this call is doing"`
+}
+
+type agentSendResult struct {
+	Label  string `json:"label"`
+	Status string `json:"status" jsonschema:"the recipient's state once the message was delivered"`
+	Note   string `json:"note,omitempty"`
+}
+
+type agentStatusParams struct {
+	Labels      []string `json:"labels,omitempty" jsonschema:"the sub-agents to inspect (and wait for); empty lists every one"`
+	Wait        bool     `json:"wait,omitempty" jsonschema:"block until those sub-agents finish, then return their reports"`
+	Timeout     int      `json:"timeout,omitempty" jsonschema:"seconds to wait at most (default 600, max 3600); implies wait"`
+	Description string   `json:"description" jsonschema:"one short human-readable phrase (under 10 words) telling the user what this call is doing"`
+}
+
+type agentStatusResult struct {
+	Status string `json:"status" jsonschema:"how many of the sub-agents shown are still running"`
+	Output string `json:"output"`
+	Note   string `json:"note,omitempty"`
+}
+
+type agentStopParams struct {
+	Label       string `json:"label" jsonschema:"the sub-agent to stop"`
+	Description string `json:"description" jsonschema:"one short human-readable phrase (under 10 words) telling the user what this call is doing"`
+}
+
+type agentStopResult struct {
+	Label  string `json:"label"`
+	Status string `json:"status"`
+	Note   string `json:"note,omitempty"`
+}
+
+type agentPeerStatusParams struct {
+	Description string `json:"description" jsonschema:"one short human-readable phrase (under 10 words) telling the user what this call is doing"`
+}
+
+// subagentParentTools are what a tab's coding agent starts and steers its
+// sub-agents with.
+func subagentParentTools(s *agentSession) []tools.Tool {
+	return []tools.Tool{
+		agentTaskTool(s),
+		agentSendTool(s),
+		agentStatusTool(s),
+		agentStopTool(s),
+	}
+}
+
+// subagentPeerTools are what a sub-agent reaches its parent and siblings
+// with.
+func subagentPeerTools(s *agentSession) []tools.Tool {
+	return []tools.Tool{
+		agentPeerSendTool(s),
+		agentPeerStatusTool(s),
+	}
+}
+
+func agentTaskTool(s *agentSession) tools.Tool {
 	return tools.NewTypedTool(
 		"task",
 		agentTaskToolDescription,
@@ -56,41 +133,20 @@ func agentTaskTool(env *agentToolEnv, getSession func() *agentSession) tools.Too
 			if prompt == "" {
 				return agentTaskResult{}, errors.New("prompt is required")
 			}
-
-			subagentID := uuid.New().String()[:8]
-			agentType := "researcher"
-			if p.Agent != "" {
-				agentType = p.Agent
+			if s.subagents == nil {
+				return agentTaskResult{}, errors.New("this session cannot start sub-agents")
 			}
-			subDesc := strings.TrimSpace(p.Description)
-			if subDesc == "" {
-				subDesc = prompt
-			}
-
-			subEnv := tools.NewSubagentToolEnv(env, subagentID)
-			// The sub-agent inherits the parent session's provider and model;
+			// A sub-agent runs on the parent session's provider and model;
 			// a named agent may pin either. An empty model resolves to the
-			// provider's configured or default model in engine.Run.
-			sess := getSession()
+			// provider's configured or default model.
 			providerID := providers.DefaultProviderID()
-			modelID := ""
-			if sess != nil {
-				if sess.provider != nil {
-					providerID = sess.provider.ID()
-				}
-				modelID = sess.modelID
+			if s.provider != nil {
+				providerID = s.provider.ID()
 			}
-
-			deferredFn := func() []tools.Tool {
-				if sess != nil {
-					return sess.deferredTools()
-				}
-				return nil
-			}
-
+			modelID := s.modelID
 			var def *subagentDef
 			if name := strings.TrimSpace(p.Agent); name != "" {
-				for _, d := range discoverSubagents(env.Cwd) {
+				for _, d := range discoverSubagents(s.args.Cwd) {
 					if d.Name == name {
 						dd := d
 						def = &dd
@@ -108,183 +164,319 @@ func agentTaskTool(env *agentToolEnv, getSession func() *agentSession) tools.Too
 					modelID = def.Model
 				}
 			}
-			cfg, _ := loadConfig()
-			if prov, ok := providers.Get(providerID); ok {
-				resolved := providers.ResolveModelID(prov, modelID, toPkgConfig(cfg))
-				subEnv.SupportsImages = func() bool { return prov.SupportsImages(resolved) }
+			a, err := s.subagents.start(subagentSpec{
+				label:       p.Label,
+				description: p.Description,
+				prompt:      prompt,
+				def:         def,
+				provider:    providerID,
+				model:       modelID,
+				inline:      !p.RunInBackground,
+			})
+			if err != nil {
+				return agentTaskResult{}, errors.New("could not start the sub-agent: " + err.Error())
 			}
-
-			// Every sub-agent works in the project the way a tab does: the
-			// project's instructions, rules, and memory in its prompt, and
-			// tools that bring in more as it reads. A named agent's own
-			// instructions head that prompt in place of ask's coding one,
-			// followed by the report tail.
-			var toolsList []tools.Tool
-			var instructions, agentName string
-			if def != nil {
-				if def.Prompt != "" {
-					instructions = def.Prompt + agentSubagentPromptTail
-				}
-				agentName = def.Name
-				toolsList = subagentTools(*def, subEnv, deferredFn, nil, nil)
-			} else {
-				toolsList = wrapFileToolsWithMemory(tools.CoreTools(subEnv, deferredFn, true), env.Cwd)
-			}
-			subEnv.Tools = tools.SessionTools{Core: func() []tools.Tool { return toolsList }, Registry: deferredFn}
-
-			run := func(runCtx context.Context) (string, error) {
-				toolsList = wrapContextAwareTools(toolsList, env.Cwd, discoverRules(env.Cwd))
-				res, err := engine.Run(runCtx, engine.RunOptions{
-					Prompt:             prompt,
-					Cwd:                env.Cwd,
-					Config:             toPkgConfig(cfg),
-					Provider:           providerID,
-					Model:              modelID,
-					AgentInstructions:  instructions,
-					AgentName:          agentName,
-					Tools:              toolsList,
-					SkipAllPermissions: true,
-					SkipMemory:         true,
-				})
-				// A sub-agent's calls are the parent session's spend, failed
-				// run or not.
-				if res != nil && sess != nil {
-					sess.recordSpend(spendSubagent, res.Usage...)
-				}
-				if err != nil {
-					return "", err
-				}
-				return strings.TrimSpace(res.Response), nil
-			}
-
-			label := "agent"
-			if p.Agent != "" {
-				label = "agent " + p.Agent
-			}
-			// startJob tracks the sub-agent as a background job; finishJob
-			// hands that job its report and wakes the session.
-			startJob := func(cancel func()) *tools.Job {
-				job := env.Jobs.AddAgent(label+": "+clipText(firstLineOf(subDesc), 80), cancel)
-				if env.Emit != nil {
-					env.Emit(engine.BgTaskStartedEvent{
-						BaseEvent:   engine.BaseEvent{TabID: env.TabID},
-						JobID:       job.ID,
-						Description: p.Description,
-					})
-				}
-				return job
-			}
-			finishJob := func(job *tools.Job, report string, err error) {
-				isErr := false
-				switch {
-				case err != nil:
-					isErr = true
-					job.AppendOutput("sub-agent failed: " + err.Error())
-					job.Finish(tools.ShellResult{ExitCode: 1})
-				case report == "":
-					isErr = true
-					job.AppendOutput("sub-agent returned no report")
-					job.Finish(tools.ShellResult{ExitCode: 1})
-				default:
-					job.AppendOutput(report)
-					job.Finish(tools.ShellResult{ExitCode: 0})
-				}
-				if env.Emit != nil {
-					env.Emit(engine.SubagentEndedEvent{
-						BaseEvent:  engine.BaseEvent{TabID: env.TabID},
-						SubagentID: subagentID,
-						IsError:    isErr,
-					})
-					env.Emit(engine.BgTaskEndedEvent{
-						BaseEvent: engine.BaseEvent{TabID: env.TabID},
-						JobID:     job.ID,
-					})
-				}
-				if sess != nil {
-					sess.agentFinished()
-				}
-			}
-
-			if env.Emit != nil {
-				env.Emit(engine.SubagentStartedEvent{
-					BaseEvent:   engine.BaseEvent{TabID: env.TabID},
-					SubagentID:  subagentID,
-					AgentType:   agentType,
-					Description: subDesc,
-					Background:  p.RunInBackground,
-				})
-			}
-
+			res := agentTaskResult{Label: a.label, Agent: a.agentName}
 			if p.RunInBackground {
-				jobCtx, cancel := context.WithCancel(context.Background())
-				job := startJob(cancel)
-				go func() {
-					report, err := run(jobCtx)
-					finishJob(job, report, err)
-				}()
-				return agentTaskResult{
-					JobID: job.ID,
-					Agent: agentType,
-					Report: "started background " + label + " as " + job.ID +
-						"; collect the report with job_output (wait: true) and stop it with job_kill",
-				}, nil
+				res.Status = string(subagentRunning)
+				res.Report = "started sub-agent " + a.label + " in the background; its report arrives on its own when you end your turn, or collect it with agent_status (labels [\"" + a.label + "\"], wait: true). Message it with agent_send and stop it with agent_stop."
+				return res, nil
 			}
 
-			// A foreground sub-agent runs on a context of its own that the
-			// turn's cancellation stops, so that when the user writes it can
-			// be handed off to a background job and outlive this call.
-			runCtx, cancelRun := context.WithCancel(context.Background())
-			stopWatch := context.AfterFunc(ctx, cancelRun)
-			type outcome struct {
-				report string
-				err    error
-			}
-			done := make(chan outcome, 1)
-			go func() {
-				report, err := run(runCtx)
-				done <- outcome{report, err}
-			}()
+			gen, done := a.runDone()
 			var steered <-chan struct{}
-			if env.Steering != nil {
-				steered = env.Steering.SteerSignal()
+			if s.env != nil && s.env.Steering != nil {
+				steered = s.env.Steering.SteerSignal()
 			}
 			var yield <-chan time.Time
 			for {
 				select {
-				case o := <-done:
-					stopWatch()
-					cancelRun()
-					if env.Emit != nil {
-						env.Emit(engine.SubagentEndedEvent{
-							BaseEvent:  engine.BaseEvent{TabID: env.TabID},
-							SubagentID: subagentID,
-							IsError:    o.err != nil || o.report == "",
-						})
+				case <-done:
+					state, report, failure := a.outcome()
+					res.Status = string(state)
+					if state != subagentFinished {
+						return agentTaskResult{}, fmt.Errorf("sub-agent %s %s: %s", a.label, state, nonEmpty(failure, nonEmpty(report, "no report")))
 					}
-					if o.err != nil {
-						return agentTaskResult{}, errors.New("sub-agent failed: " + o.err.Error())
-					}
-					if o.report == "" {
-						return agentTaskResult{}, errors.New("sub-agent returned no report")
-					}
-					return agentTaskResult{Report: o.report, Agent: agentType}, nil
+					res.Report = report
+					return res, nil
 				case <-steered:
 					steered = nil
 					yield = time.After(tools.SteerYieldGrace)
 				case <-yield:
-					stopWatch()
-					job := startJob(cancelRun)
-					go func() {
-						o := <-done
-						finishJob(job, o.report, o.err)
-					}()
-					return agentTaskResult{
-						JobID:  job.ID,
-						Agent:  agentType,
-						Report: fmt.Sprintf(agentTaskYieldNote, label, job.ID),
-					}, nil
+					yield = nil
+					if a.detach(gen) {
+						res.Status = string(subagentRunning)
+						res.Report = fmt.Sprintf(agentTaskYieldNote, a.label)
+						return res, nil
+					}
+				case <-ctx.Done():
+					a.stop()
+					return agentTaskResult{}, errors.New("cancelled: sub-agent " + a.label + " was stopped with the turn")
 				}
 			}
 		},
 	)
+}
+
+func agentSendTool(s *agentSession) tools.Tool {
+	return tools.NewTypedTool(
+		"agent_send",
+		agentSendToolDescription,
+		func(ctx adkagent.Context, p agentSendParams) (agentSendResult, error) {
+			if s.subagents == nil {
+				return agentSendResult{}, errors.New("this session has no sub-agents")
+			}
+			label := strings.TrimSpace(p.Label)
+			if err := s.subagents.send(subagentParentLabel, label, p.Message); err != nil {
+				return agentSendResult{}, err
+			}
+			a := s.subagents.get(label)
+			return agentSendResult{
+				Label:  label,
+				Status: string(a.info().state),
+				Note:   "delivered; its answer arrives as a report on its own, or collect it with agent_status (wait: true)",
+			}, nil
+		},
+	)
+}
+
+func agentStatusTool(s *agentSession) tools.Tool {
+	return tools.NewTypedTool(
+		"agent_status",
+		agentStatusToolDescription,
+		func(ctx adkagent.Context, p agentStatusParams) (agentStatusResult, error) {
+			if s.subagents == nil {
+				return agentStatusResult{}, errors.New("this session has no sub-agents")
+			}
+			var agents []*subagent
+			for _, label := range p.Labels {
+				label = strings.TrimSpace(label)
+				a := s.subagents.get(label)
+				if a == nil {
+					return agentStatusResult{}, fmt.Errorf("no sub-agent %q — agent_status with no labels lists them", label)
+				}
+				if !slices.Contains(agents, a) {
+					agents = append(agents, a)
+				}
+			}
+			detail := len(agents) > 0
+			if !detail {
+				agents = s.subagents.list()
+			}
+			if len(agents) == 0 {
+				return agentStatusResult{Status: "no sub-agents", Output: "you have started no sub-agents"}, nil
+			}
+			var note string
+			if p.Wait || p.Timeout > 0 {
+				waitOn := agents
+				if !detail {
+					waitOn = nil
+					for _, a := range agents {
+						if a.info().running() {
+							waitOn = append(waitOn, a)
+						}
+					}
+				}
+				var steered <-chan struct{}
+				if s.env != nil && s.env.Steering != nil {
+					steered = s.env.Steering.SteerSignal()
+				}
+				var err error
+				note, err = waitForSubagents(ctx, waitOn, subagentWaitTimeout(p.Timeout), steered, s.subagents.inboxSignal())
+				if err != nil {
+					return agentStatusResult{}, errors.New("cancelled while waiting for sub-agents")
+				}
+				detail = true
+				agents = waitOn
+				if len(agents) == 0 {
+					return agentStatusResult{Status: "0 running", Output: "no sub-agent is running"}, nil
+				}
+			}
+			now := time.Now()
+			var out strings.Builder
+			running := 0
+			for i, a := range agents {
+				info := a.info()
+				if info.running() {
+					running++
+				}
+				if i > 0 {
+					out.WriteString("\n")
+				}
+				out.WriteString(subagentStatusLine(info, now))
+				if detail {
+					out.WriteString("\n" + subagentDetail(a, info))
+				}
+				out.WriteString("\n")
+			}
+			res := agentStatusResult{
+				Status: fmt.Sprintf("%d of %d running", running, len(agents)),
+				Output: strings.TrimRight(out.String(), "\n"),
+			}
+			if running > 0 {
+				res.Note = note
+			}
+			return res, nil
+		},
+	)
+}
+
+func agentStopTool(s *agentSession) tools.Tool {
+	return tools.NewTypedTool(
+		"agent_stop",
+		agentStopToolDescription,
+		func(ctx adkagent.Context, p agentStopParams) (agentStopResult, error) {
+			if s.subagents == nil {
+				return agentStopResult{}, errors.New("this session has no sub-agents")
+			}
+			label := strings.TrimSpace(p.Label)
+			a := s.subagents.get(label)
+			if a == nil {
+				return agentStopResult{}, fmt.Errorf("no sub-agent %q — agent_status lists them", label)
+			}
+			_, done := a.runDone()
+			if !a.stop() {
+				return agentStopResult{Label: label, Status: string(a.info().state), Note: "it was not running"}, nil
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				return agentStopResult{Label: label, Status: string(subagentRunning), Note: "asked to stop; it is still unwinding"}, nil
+			case <-ctx.Done():
+				return agentStopResult{}, errors.New("cancelled while stopping " + label)
+			}
+			return agentStopResult{Label: label, Status: string(a.info().state), Note: "stopped; agent_send resumes it with its work in context"}, nil
+		},
+	)
+}
+
+func agentPeerSendTool(s *agentSession) tools.Tool {
+	return tools.NewTypedTool(
+		"agent_send",
+		agentPeerSendToolDescription,
+		func(ctx adkagent.Context, p agentSendParams) (agentSendResult, error) {
+			self := s.args.Subagent
+			if self == nil {
+				return agentSendResult{}, errors.New("this session is not a sub-agent")
+			}
+			label := strings.TrimSpace(p.Label)
+			if err := self.reg.send(self.label, label, p.Message); err != nil {
+				return agentSendResult{}, err
+			}
+			status := "delivered"
+			if a := self.reg.get(label); a != nil {
+				status = string(a.info().state)
+			}
+			return agentSendResult{Label: label, Status: status, Note: "delivered"}, nil
+		},
+	)
+}
+
+func agentPeerStatusTool(s *agentSession) tools.Tool {
+	return tools.NewTypedTool(
+		"agent_status",
+		agentPeerStatusToolDescription,
+		func(ctx adkagent.Context, p agentPeerStatusParams) (agentStatusResult, error) {
+			self := s.args.Subagent
+			if self == nil {
+				return agentStatusResult{}, errors.New("this session is not a sub-agent")
+			}
+			now := time.Now()
+			var lines []string
+			running := 0
+			for _, a := range self.reg.list() {
+				if a == self {
+					continue
+				}
+				info := a.info()
+				if info.running() {
+					running++
+				}
+				lines = append(lines, subagentStatusLine(info, now))
+			}
+			if len(lines) == 0 {
+				return agentStatusResult{Status: "no other sub-agents", Output: "you are the parent agent's only sub-agent"}, nil
+			}
+			return agentStatusResult{
+				Status: fmt.Sprintf("%d of %d running", running, len(lines)),
+				Output: strings.Join(lines, "\n"),
+			}, nil
+		},
+	)
+}
+
+// subagentWaitTimeout is how long an agent_status wait of the given seconds
+// may block, on job_output's bounds.
+func subagentWaitTimeout(seconds int) time.Duration {
+	if seconds <= 0 {
+		return tools.JobWaitDefault
+	}
+	return min(time.Duration(seconds)*time.Second, tools.JobWaitMax)
+}
+
+// waitForSubagents blocks until every agent's run has settled, timeout
+// passes, the user steers the turn, a sub-agent messages the parent, or ctx
+// ends — the last the only error. note says why a wait ended early.
+func waitForSubagents(ctx context.Context, agents []*subagent, timeout time.Duration, steered, inbox <-chan struct{}) (string, error) {
+	if len(agents) == 0 {
+		return "", nil
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	all := settledSignal(agents, stop)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	select {
+	case <-all:
+		return "", nil
+	case <-deadline.C:
+		return fmt.Sprintf("waited %s and they are still running; wait again only if it is still worth it", timeout), nil
+	case <-steered:
+		return "the user sent a message, which arrives with this result; answer it, then wait again with agent_status if you still need the reports", nil
+	case <-inbox:
+		return "a sub-agent sent you a message, which arrives with this result; read it, then wait again with agent_status if you still need the reports", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// subagentStatusLine is one sub-agent in an agent_status listing.
+func subagentStatusLine(i subagentInfo, now time.Time) string {
+	head := i.label
+	if i.agent != "" {
+		head += " (" + i.agent + ")"
+	}
+	parts := []string{string(i.state)}
+	if !i.started.IsZero() {
+		end := now
+		if !i.running() && !i.ended.IsZero() {
+			end = i.ended
+		}
+		parts = append(parts, watcherDuration(end.Sub(i.started)))
+	}
+	parts = append(parts, fmt.Sprintf("%d tool calls", i.calls))
+	line := head + ": " + strings.Join(parts, ", ")
+	if i.description != "" {
+		line += " — " + i.description
+	}
+	if i.running() && i.activity != "" {
+		line += "\n  now: " + i.activity
+	}
+	return line
+}
+
+// subagentDetail is what agent_status shows of one named sub-agent beyond
+// its line: its task, and once settled its latest report — or, for a run that
+// was stopped or interrupted, which owes none, its last output.
+func subagentDetail(a *subagent, info subagentInfo) string {
+	var b strings.Builder
+	b.WriteString("  task: " + clipText(firstLineOf(info.prompt), 200))
+	switch info.state {
+	case subagentRunning:
+	case subagentStopped, subagentInterrupted:
+		b.WriteString("\n" + subagentNoReportBlock(a))
+	default:
+		b.WriteString("\n" + subagentReportBlock(a))
+	}
+	return b.String()
 }

@@ -58,9 +58,11 @@ type TurnGate struct {
 	cancel      context.CancelFunc
 	interrupted bool
 	queued      []TurnInput
-	// steered is closed once input is queued for the running turn and
-	// replaced when that input is taken.
-	steered chan struct{}
+	// steered is closed once Steer queues input for the running turn and
+	// replaced when that input is taken; signaled records that it was
+	// closed. Inject queues without closing it.
+	steered  chan struct{}
+	signaled bool
 }
 
 // Begin marks a turn running; Interrupt stops it through cancel.
@@ -68,7 +70,7 @@ func (g *TurnGate) Begin(cancel context.CancelFunc) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.cancel, g.interrupted = cancel, false
-	g.steered = make(chan struct{})
+	g.steered, g.signaled = make(chan struct{}), false
 }
 
 // SteerSignal returns a channel that is closed once the running turn has
@@ -102,8 +104,23 @@ func (g *TurnGate) Steer(in TurnInput) bool {
 	if g.cancel == nil || g.interrupted {
 		return false
 	}
-	if len(g.queued) == 0 {
+	if !g.signaled {
 		close(g.steered)
+		g.signaled = true
+	}
+	g.queued = append(g.queued, in)
+	return true
+}
+
+// Inject queues in for the running turn's next model call, as Steer does,
+// without firing the steer signal: a tool blocked on a long wait keeps
+// waiting, and a foreground command is not handed off. It reports false,
+// queueing nothing, when no turn is taking input.
+func (g *TurnGate) Inject(in TurnInput) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cancel == nil || g.interrupted {
+		return false
 	}
 	g.queued = append(g.queued, in)
 	return true
@@ -121,7 +138,9 @@ func (g *TurnGate) Take(ctx context.Context) []TurnInput {
 	}
 	taken := g.queued
 	g.queued = nil
-	g.steered = make(chan struct{})
+	if g.signaled {
+		g.steered, g.signaled = make(chan struct{}), false
+	}
 	return taken
 }
 

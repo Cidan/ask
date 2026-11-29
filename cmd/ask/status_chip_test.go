@@ -24,14 +24,16 @@ func TestStatusChipRow_WorktreeOnly(t *testing.T) {
 	}
 }
 
-func TestStatusChipRow_BackgroundAgents(t *testing.T) {
+func TestStatusChipRow_BackgroundShellJobs(t *testing.T) {
 	p := newFakeProvider()
 	m := newTestModel(t, p)
 	m.width = 80
-	m.bgTasks = map[string]string{"bg-1": "toolu_1"}
-	row := m.statusChipRow()
-	if !strings.Contains(row, "1 background agent active") {
-		t.Errorf("background agent chip should render: %q", row)
+	m.bgTasks = map[string]bgTask{"job-1": {id: "job-1", description: "Tail the server log"}}
+	if m.statusChipHeight() != 1 {
+		t.Errorf("a live shell job takes the chip row")
+	}
+	if got := m.shellJobsChipLabel(); got != "[1 background shell job · Tail the server log]" {
+		t.Errorf("shell job label: %q", got)
 	}
 }
 

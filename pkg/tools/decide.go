@@ -84,9 +84,11 @@ type DecideResult struct {
 }
 
 // decideRefusedTools are the tools decide will not run: they write, steer
-// the session or the workflow, start agents, or would recurse.
+// the session or the workflow, start or steer agents (agent_status takes
+// reports the session's model would then never read), or would recurse.
 var decideRefusedTools = map[string]bool{
 	"decide": true, "task": true, "invoke_tool": true, "todos": true,
+	"agent_send": true, "agent_status": true, "agent_stop": true,
 	"write": true, "edit": true, "job_kill": true,
 	"end_turn": true, "finish_workflow": true, "exit_loop": true, "save_artifact": true,
 	"preload_memory": true, "remind_todos": true, "inject_tool_images": true,

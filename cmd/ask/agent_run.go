@@ -91,6 +91,10 @@ type agentSession struct {
 	// finishes, so an idle tab can hand the model its report.
 	agentDone chan struct{}
 
+	// subagents is the sub-agents this session started; nil for a session
+	// that is itself a sub-agent.
+	subagents *subagentRegistry
+
 	sessionID string
 	store     *agentSessionStore
 	sessSvc   session.Service
@@ -168,8 +172,12 @@ func (s *agentSession) currentTools() []tools.Tool {
 
 func (s *agentSession) deferredTools() []tools.Tool {
 	s.toolsMu.Lock()
-	defer s.toolsMu.Unlock()
-	return append([]tools.Tool(nil), s.deferred...)
+	out := append([]tools.Tool(nil), s.deferred...)
+	s.toolsMu.Unlock()
+	if p := s.parentSession(); p != nil && p.mcp != nil {
+		out = append(out, p.mcp.Tools()...)
+	}
+	return out
 }
 
 func (s *agentSession) isCoreToolName(name string) bool {
@@ -218,6 +226,9 @@ func (s *agentSession) recordSpend(kind string, records ...providers.Usage) {
 	}
 	if known {
 		s.emit(costMsg{costUSD: cost})
+	}
+	if a := s.args.Subagent; a != nil && a.reg.parent != nil {
+		a.reg.parent.recordSpend(spendSubagent, records...)
 	}
 	if s.store == nil {
 		return
@@ -270,12 +281,6 @@ func (s *agentSession) emit(msg tea.Msg) {
 	case todoUpdatedMsg:
 		m.proc = s.proc
 		msg = m
-	case subagentStartedMsg:
-		m.proc = s.proc
-		msg = m
-	case subagentEndedMsg:
-		m.proc = s.proc
-		msg = m
 	case bgTaskStartedMsg:
 		m.proc = s.proc
 		msg = m
@@ -303,8 +308,18 @@ func (s *agentSession) emit(msg tea.Msg) {
 	case tabTopicMsg:
 		m.proc = s.proc
 		msg = m
+	case subagentMsg:
+		m.proc = s.proc
+		msg = m
+	case subagentNoteMsg:
+		m.proc = s.proc
+		msg = m
 	}
 	msg = injectTabID(msg, s.args.TabID)
+	if a := s.args.Subagent; a != nil {
+		a.observe(msg)
+		return
+	}
 	s.chMu.Lock()
 	if !s.chClosed {
 		select {
@@ -385,9 +400,19 @@ func (s *agentSession) run() {
 	for {
 		select {
 		case turn := <-s.sendCh:
-			runTurns(turn)
+			if a := s.args.Subagent; a != nil {
+				if a.turnTaken() {
+					runTurns(turn)
+				}
+				a.turnsSettled()
+			} else {
+				runTurns(turn)
+			}
 		case <-s.agentDone:
 		case <-s.closed:
+			if s.subagents != nil {
+				s.subagents.closeAll()
+			}
 			if s.env != nil && s.env.Jobs != nil {
 				s.env.Jobs.KillAll()
 			}
@@ -416,32 +441,35 @@ func (s *agentSession) agentFinished() {
 }
 
 // pendingAgentReports is the turn that hands the model the reports of the
-// background sub-agents it started and never collected, once the last of
-// them has finished. The run loop asks only between turns, so a report goes
-// either to job_output inside a turn or here, never both. Only a chat tab
-// gets it: a watcher run waits for its agents itself, and a workflow run's
-// turns belong to its graph.
+// sub-agents it started and never collected, once the last of them has
+// finished. The run loop asks only between turns, so a report goes either
+// to agent_status inside a turn or here, never both. Only a chat tab gets
+// it: a watcher run waits for its agents itself, and a workflow run's turns
+// belong to its graph.
 func (s *agentSession) pendingAgentReports() (agentTurn, bool) {
-	if s.args.InWorkflow || s.workflowAgent != nil || s.args.Background || s.env == nil || s.env.Jobs == nil {
+	if s.args.InWorkflow || s.workflowAgent != nil || s.args.Background || s.subagents == nil {
 		return agentTurn{}, false
 	}
-	jobs := s.env.Jobs.UndeliveredAgents()
-	if len(jobs) == 0 {
+	agents := s.subagents.undelivered()
+	if len(agents) == 0 || !allSettled(agents) {
 		return agentTurn{}, false
 	}
-	for _, j := range jobs {
-		if _, _, done, _ := j.Snapshot(); !done {
-			return agentTurn{}, false
-		}
+	summary := fmt.Sprintf("reports from %d finished sub-agents delivered to the model", len(agents))
+	if len(agents) == 1 {
+		summary = "report from finished sub-agent " + agents[0].label + " delivered to the model"
 	}
-	summary := fmt.Sprintf("%d background agents finished; their reports went to the model", len(jobs))
-	if len(jobs) == 1 {
-		summary = "background " + jobs[0].Command + " finished; its report went to the model"
-	}
-	text := agentReportsTurn(jobs)
-	debugLog("tab %d: handing %d background agent reports to the model", s.args.TabID, len(jobs))
+	text := subagentReportsTurn(agents)
+	debugLog("tab %d: handing %d sub-agent reports to the model", s.args.TabID, len(agents))
 	s.emit(agentReportsMsg{summary: summary})
 	return agentTurn{text: text}, true
+}
+
+// parentSession is the session this one is a sub-agent of, or nil.
+func (s *agentSession) parentSession() *agentSession {
+	if a := s.args.Subagent; a != nil {
+		return a.reg.parent
+	}
+	return nil
 }
 
 type streamToADKModel struct {
@@ -484,6 +512,11 @@ func (m *streamToADKModel) GenerateContent(ctx context.Context, req *adkmodel.LL
 
 func (s *agentSession) beforeModelCallback(ctx adkagent.Context, req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
 	taken := s.gate.Take(ctx)
+	if s.subagents != nil && ctx.Err() == nil {
+		if notes := s.subagents.takeNotices(); len(notes) > 0 {
+			taken = append([]engine.TurnInput{{Text: strings.Join(notes, "\n\n")}}, taken...)
+		}
+	}
 	if len(taken) == 0 {
 		return nil, nil
 	}
@@ -579,11 +612,22 @@ func (s *agentSession) runTurn(turn agentTurn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.gate.Begin(cancel)
 	defer cancel()
+	if a := s.args.Subagent; a != nil && a.stoppingRun() {
+		s.gate.Interrupt()
+	}
 
 	s.emit(streamStatusMsg{status: "thinking…"})
 
 	if expanded, ok := expandSkillInvocation(s.args.Cwd, turn.text); ok {
 		turn.text = expanded
+	}
+	// Notices pending when the turn starts go in the turn's own message: a
+	// second user content on the first call reaches a model that holds its
+	// own history (claude-code) as a separate message it defers.
+	if s.subagents != nil {
+		if notes := s.subagents.takeNotices(); len(notes) > 0 {
+			turn.text = strings.Join(append(notes, turn.text), "\n\n")
+		}
 	}
 
 	activeTools := s.currentTools()
@@ -720,6 +764,7 @@ func (s *agentSession) runTurn(turn agentTurn) {
 	adkUserMsg := engine.TurnInput{Text: turn.text, Files: turn.files}.Content()
 
 	var finalResponseText strings.Builder
+	var lastMessage string
 	var latestThoughtSig []byte
 	var touchedFiles []string
 	invocationID := ""
@@ -733,7 +778,7 @@ func (s *agentSession) runTurn(turn agentTurn) {
 			// A cancelled turn is not always reported as context.Canceled:
 			// ADK can end it with a panic it recovered from its own node.
 			if ctx.Err() != nil || isAgentCancel(err) {
-				s.emit(providerDoneMsg{res: providerResult{SessionID: s.sessionID}})
+				s.emit(providerDoneMsg{res: providerResult{SessionID: s.sessionID, Final: lastMessage}})
 				s.emit(turnCompleteMsg{})
 				return
 			}
@@ -763,6 +808,7 @@ func (s *agentSession) runTurn(turn agentTurn) {
 				model:     u.Model,
 				costUSD:   u.CostUSD,
 				costKnown: u.CostKnown(),
+				usage:     u,
 			})
 		}
 
@@ -865,9 +911,13 @@ func (s *agentSession) runTurn(turn agentTurn) {
 			// (workflow step capture, the done message).
 			if !event.LLMResponse.Partial {
 				var blockText strings.Builder
+				answers := false
 				for _, part := range event.LLMResponse.Content.Parts {
 					if part != nil && !part.Thought && part.Text != "" {
 						blockText.WriteString(part.Text)
+					}
+					if part != nil && part.FunctionResponse != nil {
+						answers = true
 					}
 				}
 				if txt := blockText.String(); txt != "" {
@@ -875,6 +925,12 @@ func (s *agentSession) runTurn(turn agentTurn) {
 						finalResponseText.WriteString("\n")
 					}
 					finalResponseText.WriteString(txt)
+				}
+				// Every model message replaces the last, text or not: a
+				// final one with no text leaves no message, never the
+				// preamble of an earlier tool call.
+				if event.LLMResponse.Content.Role != genai.RoleUser && !answers {
+					lastMessage = strings.TrimSpace(blockText.String())
 				}
 			}
 		}
@@ -897,6 +953,7 @@ func (s *agentSession) runTurn(turn agentTurn) {
 		res: providerResult{
 			SessionID: s.sessionID,
 			Result:    respText,
+			Final:     lastMessage,
 		},
 	})
 	s.emit(turnCompleteMsg{})

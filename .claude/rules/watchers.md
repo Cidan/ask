@@ -114,15 +114,17 @@ are local; `String()` is the canonical spelling and round-trips.
   `workflowGraphOpts{background: true}` (no tracker, no memory ingest),
   every step carrying the project's context the same way.
 - A chat-session run can start sub-agents with `task`. The session closes
-  when the run ends, which kills its jobs, so a turn that ends with
-  background sub-agents the model has not collected
-  (`Jobs.UndeliveredAgents`: running, or finished but never read) does
-  not end the run: it waits for them (activity `waiting for N background
-  agents`, still counting cost and honoring stop), then queues one more
-  turn carrying their reports (`agentReportsTurn`, one `<agent_report>`
-  each), and repeats until a turn ends with none owed. That turn's answer
-  is the run's. Background bash jobs are not waited for — a server never
-  ends. A workflow target's steps get no such turn; the graph is done.
+  when the run ends, which closes its sub-agents, so a turn that ends
+  with sub-agents the model has not collected
+  (`sess.subagents.undelivered()`: running, or settled but never read)
+  does not end the run: it waits for them (`settledSignal`; activity
+  `awaiting N sub-agents`, still counting cost and honoring stop), then
+  queues one more turn carrying their reports (`subagentReportsTurn`, one
+  `<subagent_report label=… status=…>` each), and repeats until a turn
+  ends with none owed. That turn's answer is the run's. A watcher run's
+  sub-agents emit to its synthetic tab id, which no tab shows. Background
+  bash jobs are not waited for — a server never ends. A workflow
+  target's steps get no such turn; the graph is done.
 - Permissions follow the configured Skip All Permissions. Runs work in the
   watcher's directory, never a fresh worktree (a chatty watcher would
   leave a worktree and branch per check).

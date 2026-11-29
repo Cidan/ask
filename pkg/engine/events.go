@@ -17,8 +17,6 @@ const (
 	EventKindSpend           EventKind = "spend"
 	EventKindModelInfo       EventKind = "model_info"
 	EventKindTodoUpdate      EventKind = "todo_update"
-	EventKindSubagentStarted EventKind = "subagent_started"
-	EventKindSubagentEnded   EventKind = "subagent_ended"
 	EventKindBgTaskStarted   EventKind = "bg_task_started"
 	EventKindBgTaskEnded     EventKind = "bg_task_ended"
 	EventKindDone            EventKind = "done"
@@ -174,36 +172,19 @@ type TodoUpdateEvent struct {
 
 func (TodoUpdateEvent) Kind() EventKind { return EventKindTodoUpdate }
 
-// SubagentStartedEvent is emitted when a subagent starts execution.
-type SubagentStartedEvent struct {
-	BaseEvent
-	SubagentID  string `json:"subagent_id"`
-	AgentType   string `json:"agent_type"`
-	Description string `json:"description"`
-	Background  bool   `json:"background,omitempty"`
-}
-
-func (SubagentStartedEvent) Kind() EventKind { return EventKindSubagentStarted }
-
-// SubagentEndedEvent is emitted when a subagent completes execution.
-type SubagentEndedEvent struct {
-	BaseEvent
-	SubagentID string `json:"subagent_id"`
-	IsError    bool   `json:"is_error,omitempty"`
-}
-
-func (SubagentEndedEvent) Kind() EventKind { return EventKindSubagentEnded }
-
-// BgTaskStartedEvent is emitted when a background job starts.
+// BgTaskStartedEvent is emitted when a background shell job starts.
+// Description is the model-authored phrase of the bash call that started
+// it; Command is the shell command.
 type BgTaskStartedEvent struct {
 	BaseEvent
 	JobID       string `json:"job_id"`
 	Description string `json:"description"`
+	Command     string `json:"command,omitempty"`
 }
 
 func (BgTaskStartedEvent) Kind() EventKind { return EventKindBgTaskStarted }
 
-// BgTaskEndedEvent is emitted when a background job completes.
+// BgTaskEndedEvent is emitted when a background shell job exits.
 type BgTaskEndedEvent struct {
 	BaseEvent
 	JobID    string `json:"job_id"`

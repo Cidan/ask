@@ -67,6 +67,15 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		newModel = opened
 		cmd = tea.Batch(cmd, openCmd)
 	}()
+	switch msg.(type) {
+	case tea.WindowSizeMsg, spinner.TickMsg:
+		if childCmd := m.forwardToChildren(msg); childCmd != nil {
+			defer func() { cmd = tea.Batch(cmd, childCmd) }()
+		}
+	}
+	if nm, rcmd, ok := m.routeSubagents(msg); ok {
+		return nm, rcmd
+	}
 	switch msg := msg.(type) {
 	case issueLoadingTickMsg:
 		// High-fps loader animation. Drop ticks aimed at a different
@@ -424,71 +433,22 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 			return m, nil
 		}
 		if m.bgTasks == nil {
-			m.bgTasks = map[string]string{}
+			m.bgTasks = map[string]bgTask{}
 		}
-		m.bgTasks[msg.taskID] = msg.toolUseID
-		debugLog("bgTaskStartedMsg tab=%d task_id=%s tool_use_id=%s bgTasks=%d",
-			m.id, msg.taskID, msg.toolUseID, len(m.bgTasks))
+		m.bgTasks[msg.jobID] = bgTask{
+			id:          msg.jobID,
+			description: msg.description,
+			command:     msg.command,
+			started:     time.Now(),
+		}
+		debugLog("bgTaskStartedMsg tab=%d job=%s bgTasks=%d", m.id, msg.jobID, len(m.bgTasks))
 		return m, nil
 
 	case bgTaskEndedMsg:
 		if !m.matchesTabID(msg.tabID, msg.proc) {
 			return m, nil
 		}
-		delete(m.bgTasks, msg.taskID)
-		return m, nil
-
-	case subagentStartedMsg:
-		if !m.matchesTabID(msg.tabID, msg.proc) {
-			return m, nil
-		}
-		if m.activeSubagents == nil {
-			m.activeSubagents = make(map[string]string)
-		}
-		desc := msg.description
-		if desc == "" {
-			desc = msg.agentType
-		}
-		if desc == "" {
-			desc = "research subagent"
-		}
-		m.activeSubagents[msg.subagentID] = desc
-		return m, nil
-
-	case subagentEndedMsg:
-		if !m.matchesTabID(msg.tabID, msg.proc) {
-			return m, nil
-		}
-		if m.activeSubagents != nil {
-			delete(m.activeSubagents, msg.subagentID)
-		}
-		return m, nil
-
-	case hookSubagentStartMsg:
-		// Observability only: SubagentStart fires for every Task-spawned
-		// sub-agent, including foreground ones, so we can't use it as a
-		// bgTasks increment without over-counting. The debug log is
-		// useful for verifying whether agent_id correlates with the
-		// task_id we get from the stream's task_started event.
-		debugLog("hookSubagentStartMsg tab=%d agent_id=%s agent_type=%s bgTasks=%d",
-			msg.tabID, msg.agentID, msg.agentType, len(m.bgTasks))
-		return m, nil
-
-	case hookSubagentStopMsg:
-		// Authoritative cleanup. agent_id may be the task_id (direct
-		// hit on the bgTasks key) or the spawning Task call's
-		// tool_use_id (a provider may report either). Try both before
-		// giving up.
-		// Foreground sub-agents and unknown ids are no-ops.
-		reaped := reapBgTaskByAgentID(m.bgTasks, msg.agentID)
-		switch reaped {
-		case "":
-			debugLog("hookSubagentStopMsg tab=%d agent_id=%s agent_type=%s no match in bgTasks=%d",
-				msg.tabID, msg.agentID, msg.agentType, len(m.bgTasks))
-		default:
-			debugLog("hookSubagentStopMsg reaping stuck bgTask tab=%d agent_id=%s task_id=%s bgTasks=%d→%d",
-				msg.tabID, msg.agentID, reaped, len(m.bgTasks)+1, len(m.bgTasks))
-		}
+		delete(m.bgTasks, msg.jobID)
 		return m, nil
 
 	case toolDiffMsg:
@@ -592,7 +552,6 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		m.status = ""
 		m.todos = nil
 		m.taskListExpanded = false
-		m.activeSubagents = nil
 		m.bgTasks = nil
 		m.dismissCancelTurnConfirmIfIdle()
 		if m.mode == modeApproval {
@@ -631,7 +590,7 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		// Workflow tabs don't pin a virtual session — every step
 		// is a fresh one-shot, so persisting native session ids
 		// would just leak orphan VS rows.
-		if msg.res.SessionID != "" && m.workflowRun == nil {
+		if msg.res.SessionID != "" && m.workflowRun == nil && m.subagentLink == nil {
 			m.sessionID = msg.res.SessionID
 			m.recordVirtualSession(msg.res.SessionID)
 		}
@@ -646,14 +605,12 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 			m.pendingWorkflow = nil
 			m.todos = nil
 			m.taskListExpanded = false
-			m.activeSubagents = nil
 		case msg.res.IsError:
 			m.appendHistory(outputStyle.Render(errStyle.Render("error: " + msg.res.Result)))
 			m.status = ""
 			m.pendingWorkflow = nil
 			m.todos = nil
 			m.taskListExpanded = false
-			m.activeSubagents = nil
 		}
 		m.refreshPathMatches()
 		return m, nil
@@ -725,7 +682,6 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		m.status = ""
 		m.todos = nil
 		m.taskListExpanded = false
-		m.activeSubagents = nil
 		m.dismissCancelTurnConfirmIfIdle()
 		var pendingWFCmd tea.Cmd
 		if m.pendingWorkflow != nil {
@@ -896,6 +852,7 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		if msg.usage != nil {
 			m.restoreUsage(*msg.usage)
 		}
+		m.restoreSubagents(msg.subagents)
 		if !msg.silent {
 			m.transcript = append(m.transcript, transcriptItem{
 				kind: trPrerendered,
@@ -1533,6 +1490,11 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		if m.mergePRConfirming {
 			return m.updateMergePRConfirm(msg)
 		}
+		// A sub-agent's view is a conversation, not a tab: it has no
+		// screens of its own.
+		if m.subagentLink != nil {
+			return m.updateInput(msg)
+		}
 		// Screen-switching keys (Ctrl+I → issues, Ctrl+R → PRs,
 		// Ctrl+O → ask) are
 		// global within a tab but blocked while a modal/confirm overlay
@@ -1626,10 +1588,13 @@ func (m model) updateInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.workflowPicker != nil {
 		return m.updateWorkflowPicker(msg)
 	}
+	if m.jobsPanel != nil {
+		return m.updateJobsPanel(msg)
+	}
 	if m.shellMode {
 		return m.updateShellInput(msg)
 	}
-	if msg.Text == "!" && m.input.Value() == "" && len(m.pending) == 0 && !m.busy() {
+	if msg.Text == "!" && m.input.Value() == "" && len(m.pending) == 0 && !m.busy() && m.subagentLink == nil {
 		m.shellMode = true
 		m.shellBsArmed = false
 		m.resetHistoryNav()
@@ -1650,6 +1615,14 @@ func (m model) updateInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	isExitKey := isCtrlC || (isCtrlD && m.input.Value() == "" && len(m.pending) == 0)
 	if !isExitKey {
 		m.exitArmed = false
+	}
+	if isExitKey && m.subagentLink != nil && !(isCtrlC && m.busy()) {
+		if isCtrlC {
+			m.input.Reset()
+			m.pending = nil
+			m.resetHistoryNav()
+		}
+		return m, nil
 	}
 	if isExitKey {
 		if isCtrlC && m.busy() {
@@ -1682,10 +1655,14 @@ func (m model) updateInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	km := currentKeyMap()
 	if km.Matches(ActionTaskListToggle, msg) {
-		if len(m.todos) > 0 || len(m.activeSubagents) > 0 {
+		if len(m.todos) > 0 || len(m.runningSubagents()) > 0 {
 			m.taskListExpanded = !m.taskListExpanded
 			return m, nil
 		}
+	}
+	if m.subagentLink != nil && (km.Matches(ActionWorktreeLink, msg) || km.Matches(ActionProviderSwitch, msg) ||
+		km.Matches(ActionSkillsBrowser, msg) || km.Matches(ActionChatWorkflow, msg)) {
+		return m, nil
 	}
 	if km.Matches(ActionWorktreeLink, msg) {
 		return m.toggleWorktreeLink()
@@ -1835,6 +1812,11 @@ func (m model) updateInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			if line == "" && len(m.pending) == 0 {
 				return m, nil
+			}
+			if m.subagentLink != nil {
+				m.recordInputHistory(val)
+				m.input.Reset()
+				return m.sendToSubagent(val)
 			}
 			if m.busy() && (strings.HasPrefix(line, "/") || m.pathPickerCmd() != "" || bareCommand(line) != "") {
 				return m, nil
@@ -2065,6 +2047,10 @@ func (m model) cancelTurn() (model, tea.Cmd) {
 		return m, nil
 	}
 	m.responseActive = false
+	if m.subagentLink != nil {
+		m.appendHistory(outputStyle.Render(dimStyle.Render("✗ stopping · sub-agent " + m.subagentLink.label)))
+		return m, m.stopSubagentCmd()
+	}
 	globalCoordinator.CancelWorkflow(m.id)
 	m.appendHistory(outputStyle.Render(dimStyle.Render("✗ cancelled")))
 	return m, nil
@@ -2377,6 +2363,7 @@ func (m model) handleCommand(line string) (tea.Model, tea.Cmd) {
 		return m, loadSessionsCmd(m.id, m.cwd)
 	case "/new", "/clear":
 		m.killProc()
+		m.clearSubagents()
 		m.sessionID = ""
 		m.sessionMinted = false
 		m.resumeCwd = ""
@@ -2429,6 +2416,8 @@ func (m model) handleCommand(line string) (tea.Model, tea.Cmd) {
 		return m, modelCatalogRefreshCmd(false)
 	case "/watchers":
 		return m.enterWatchersScreen()
+	case "/jobs":
+		return m.openJobsPanel(), nil
 	case "/quit":
 		return m, func() tea.Msg { return quitAppMsg{} }
 	}
@@ -2524,7 +2513,7 @@ func slashCmdsContain(items []slashCmd, typed string) bool {
 
 func (m model) filterSlashCmds() []slashCmd {
 	val := m.input.Value()
-	if !strings.HasPrefix(val, "/") {
+	if !strings.HasPrefix(val, "/") || m.subagentLink != nil {
 		return nil
 	}
 	builtins := append(m.provider.BaseSlashCommands(), appBuiltinSlashCmds...)
@@ -2549,28 +2538,6 @@ func (m model) filterSlashCmds() []slashCmd {
 		}
 	}
 	return out
-}
-
-// reapBgTaskByAgentID drops the bgTasks entry whose key (task_id) or
-// stored value (the spawning Task call's tool_use_id) equals agentID.
-// Returns the removed task_id, or "" when nothing matched. Tolerates a
-// nil map — late hook deliveries after killProc/providerExitedMsg
-// reset bgTasks to nil routinely.
-func reapBgTaskByAgentID(bgTasks map[string]string, agentID string) string {
-	if agentID == "" || len(bgTasks) == 0 {
-		return ""
-	}
-	if _, ok := bgTasks[agentID]; ok {
-		delete(bgTasks, agentID)
-		return agentID
-	}
-	for taskID, toolUseID := range bgTasks {
-		if toolUseID != "" && toolUseID == agentID {
-			delete(bgTasks, taskID)
-			return taskID
-		}
-	}
-	return ""
 }
 
 func (m model) sendToProvider(line string) (tea.Model, tea.Cmd) {

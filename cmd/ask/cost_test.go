@@ -3,8 +3,8 @@ package main
 // Session cost meter — stepCostUSD pricing math against the embedded
 // catwalk catalog, formatUSD, the usageMsg/costMsg/tabTitleMsg
 // accumulation handlers, the per-surface resets (/new, /clear,
-// cross-provider swap, /resume pick), the task tool's sub-agent cost
-// emission, and the sidebar cost row derivation.
+// cross-provider swap, /resume pick), and the sidebar cost row derivation.
+// Sub-agent spend is subagents_test.go's.
 
 import (
 	"context"
@@ -260,116 +260,6 @@ func TestProviderModelSwapCostMeter(t *testing.T) {
 	mi2, _ := runUpdate(t, mi, usageMsg{tokens: 60_000, provider: "vertex", model: "gemini-2.5-pro"})
 	if mi2.usageEstimated || mi2.lastUsageTokens != 60_000 {
 		t.Errorf("real reading did not replace the estimate: %d estimated=%v", mi2.lastUsageTokens, mi2.usageEstimated)
-	}
-}
-
-func TestTaskToolExecution(t *testing.T) {
-	origModelBuilder := engine.ModelBuilder
-	defer func() { engine.ModelBuilder = origModelBuilder }()
-
-	engine.ModelBuilder = func(ctx context.Context, p providers.Provider, cfg config.Config, modelID string) (adkmodel.LLM, error) {
-		return &mockADKModel{
-			name: modelID,
-			generateFunc: func(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
-				return func(yield func(*adkmodel.LLMResponse, error) bool) {
-					yield(&adkmodel.LLMResponse{
-						Content: &genai.Content{
-							Role: genai.RoleModel,
-							Parts: []*genai.Part{
-								genai.NewPartFromText("report findings"),
-							},
-						},
-						FinishReason: genai.FinishReasonStop,
-					}, nil)
-				}
-			},
-		}, nil
-	}
-
-	env, events := newTestToolEnv(t)
-	tool := agentTaskTool(env, func() *agentSession { return nil })
-	resp := runTool(t, tool, agentTaskParams{Prompt: "find it", Description: "search"})
-	if resp.IsError {
-		t.Fatalf("task tool failed: %+v", resp)
-	}
-	if !strings.Contains(resp.Content, "report findings") {
-		t.Errorf("unexpected content: %q", resp.Content)
-	}
-
-	startedFound := false
-	endedFound := false
-	for _, ev := range *events {
-		if _, ok := ev.(subagentStartedMsg); ok {
-			startedFound = true
-		}
-		if _, ok := ev.(subagentEndedMsg); ok {
-			endedFound = true
-		}
-	}
-	if !startedFound {
-		t.Error("expected subagentStartedMsg to be emitted")
-	}
-	if !endedFound {
-		t.Error("expected subagentEndedMsg to be emitted")
-	}
-}
-
-func TestTaskToolBackgroundExecution(t *testing.T) {
-	origModelBuilder := engine.ModelBuilder
-	defer func() { engine.ModelBuilder = origModelBuilder }()
-
-	engine.ModelBuilder = func(ctx context.Context, p providers.Provider, cfg config.Config, modelID string) (adkmodel.LLM, error) {
-		return &mockADKModel{
-			name: modelID,
-			generateFunc: func(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
-				return func(yield func(*adkmodel.LLMResponse, error) bool) {
-					yield(&adkmodel.LLMResponse{
-						Content: &genai.Content{
-							Role: genai.RoleModel,
-							Parts: []*genai.Part{
-								genai.NewPartFromText("bg report"),
-							},
-						},
-						FinishReason: genai.FinishReasonStop,
-					}, nil)
-				}
-			},
-		}, nil
-	}
-
-	env, events := newTestToolEnvSnapshot(t)
-	tool := agentTaskTool(env, func() *agentSession { return nil })
-	resp := runTool(t, tool, agentTaskParams{
-		Prompt:          "bg search",
-		Description:     "bg task",
-		RunInBackground: true,
-	})
-	if resp.IsError {
-		t.Fatalf("task tool failed: %+v", resp)
-	}
-	if !strings.Contains(resp.Content, "started background") {
-		t.Errorf("unexpected background response: %q", resp.Content)
-	}
-	// The sub-agent keeps running after the tool returns; let it finish —
-	// its last emit is the job's end — before the deferred seam restore,
-	// which it would otherwise race.
-	waitFor(t, func() bool {
-		for _, ev := range events() {
-			if _, ok := ev.(bgTaskEndedMsg); ok {
-				return true
-			}
-		}
-		return false
-	})
-
-	startedFound := false
-	for _, ev := range events() {
-		if s, ok := ev.(subagentStartedMsg); ok && s.background {
-			startedFound = true
-		}
-	}
-	if !startedFound {
-		t.Error("expected background subagentStartedMsg to be emitted")
 	}
 }
 

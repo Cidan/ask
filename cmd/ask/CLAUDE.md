@@ -159,12 +159,20 @@ lockstep (`.claude/rules/issues.md`).
 ## App layer and tabs
 
 - sidebar.go is the only tab presentation (`tabBarHeight` is 0): width
-  terminal/5 clamped to [30,48]; 5-row cards — title (`tabTitle` plus
+  terminal/5 clamped to [30,48]; cards of 5 fixed rows — title (`tabTitle` plus
   ` · tabTopic` when the memory topic is known, else short cwd) with `▸`
   on the active card and a badge (`⚠` needs input,
   `✗`/`✓` workflow failed/done, `●` busy), provider/model, context %
   and session spend (`sidebarCost`), activity (workflow step,
-  in_progress todo, stream status, idle).
+  in_progress todo, stream status, running sub-agents, idle) — plus one
+  row per sub-agent (`sidebarSubagentRows`: all of them up to
+  `sidebarMaxSubagentRows`, else the running ones and the latest to end,
+  and a "more · open /jobs" row), drawn under the activity row before the
+  separator. Cards are therefore of variable height
+  (`sidebarCardHeightAt`); `sidebarCardsFitting`, `sidebarScrollOffset`
+  (the first card from which the active one still fits), and
+  `sidebarEntryAt` (card, sub-agent row, or more row under a screen row)
+  derive the geometry from it.
 - **Context and cost meters** (`sidebarCost`). Every model call's
   usage record (`providers.Usage`, attached by `engine.ModelBuilder`'s
   wrapper and read with `engine.ResponseUsage`) arrives as a `usageMsg`
@@ -207,9 +215,13 @@ lockstep (`.claude/rules/issues.md`).
   (`sidebarWatcherFooterHeight`) reserved out of the cards the same way;
   a click on it opens `/watchers`. Watchers — the hub, its poll loop,
   background runs, parked approvals — are `.claude/rules/watchers.md`.
-- The list cursor IS `app.active`. `ActionSidebarFocus` (Tab) takes
+- The list cursor IS `app.active` plus the active tab's
+  `viewingSubagent`. `ActionSidebarFocus` (Tab) takes
   focus only when `model.wantsTabKey()` is false; while focused,
-  Up/Down/j/k switch tabs immediately, a printable rune bounces focus
+  Up/Down/j/k step through cards and sub-agent rows (`moveSidebarCursor`,
+  wrapping: a card shows its tab's chat, a row opens that sub-agent's
+  view, leaving a tab returns it to its chat), a click on a row opens it
+  and on the more row opens `/jobs`, a printable rune bounces focus
   back and types, Esc/Enter/Tab return, `ActionTabClose` closes. When
   the active tab has a modal open (one can arrive while the list has
   focus), focus drops and every key goes to the modal.
@@ -266,6 +278,32 @@ lockstep (`.claude/rules/issues.md`).
   the active tab as herdr's resume command; the active tab's title and
   `tabs`/`model` tokens as display metadata. `tea.ResumeMsg` calls
   `Reclaim`, since herdr drops the agent while ask is suspended.
+- **Sub-agents in the tab** (subagent_view.go). `model.subagents` is one
+  `subagentView` per sub-agent of the tab's session, fed by
+  `subagentMsg` through `routeSubagents` (the head of `model.Update`,
+  before the type switch): its `info` drives the sidebar rows, the task
+  block (`todoBlock` lists running sub-agents whether or not the tab is
+  busy), the status chip, and `/jobs`; a run's end appends a settle line
+  to the tab's transcript. Its `child` is a full chat `model`
+  (`newSubagentChild`: negative id, the tab's toast, `subagentLink` set)
+  built when the tab sees the sub-agent start — then it streams `inner`
+  from the first turn, `proc` = `sessProc` so `matchesTabID` takes it —
+  or when the user opens a restored one (`openSubagent` reads the stored
+  transcript, `subagentTranscriptLoadedMsg`). While `viewingSubagent` is
+  set and no modal is open on the tab, `View` returns the child's and
+  keys, mouse, and paste go to it; Esc (no confirm, no shell mode) returns
+  to the tab. `WindowSizeMsg` and spinner ticks go to every child. A
+  child is a conversation, not a tab: `busy` is its sub-agent's state,
+  Enter sends through the parent (`sendToSubagent` →
+  `subagentUserSendMsg` → `Coordinator.EnsureSession` →
+  `subagents.userSend`), cancel stops the sub-agent (`subagentStopMsg`),
+  and it skips screens, slash commands, shell mode, pickers, tab close,
+  tab titles, and virtual sessions. A resumed tab restores the rows from
+  `historyLoadedMsg.subagents` (`loadSubagentsFor`); `/new` and `/clear`
+  forget them. `/jobs` (jobs_panel.go) lists every sub-agent and the
+  tab's live shell jobs (`bgTasks`, last output line read from the
+  session's `JobManager`): Enter opens a sub-agent, k stops one or kills
+  a job.
 - Workflows supplant the origin tab (`app.supplantWorkflow`): the
   provider/session state goes into `workflowTabSnapshot`, the live
   session is killed, `workflowRun` is set, `skipAllPermissions` forced
@@ -313,17 +351,23 @@ lockstep (`.claude/rules/issues.md`).
   tab's prompt headed by its own instructions (`buildAgentSystemPrompt`
   → `PromptOptions.AgentInstructions`), its name
   (`agentSession.agentName`), and its tool grants plus what every
-  session gets (`subagentTools`).
+  session gets (`subagentTools`). `ProviderSessionArgs.Subagent` makes the
+  session a sub-agent of another (`.claude/rules/tools.md`, Sub-agents):
+  `emit` hands everything to `subagent.observe` instead of the program,
+  which folds it into the sub-agent's state and re-emits it through the
+  parent session as a `subagentMsg`.
 - The protocol every tab depends on (types.go; `emit` tags `proc` and
   tab): `streamStatusMsg`, `assistantTextMsg`,
   `toolCallMsg`/`toolResultMsg`, `toolDiffMsg`, `todoUpdatedMsg`,
   `usageMsg`/`costMsg`, `providerModelMsg`,
-  `subagentStartedMsg`/`subagentEndedMsg`,
-  `bgTaskStartedMsg`/`bgTaskEndedMsg`, `queuedMessageDrainedMsg`, then
+  `subagentMsg` (a sub-agent's state, and one message of its session's
+  stream as `inner`, tagged with that session's `sessProc`) and
+  `subagentNoteMsg`, `bgTaskStartedMsg`/`bgTaskEndedMsg` (shell jobs only:
+  id, description, command; exit code), `queuedMessageDrainedMsg`, then
   `providerDoneMsg` BEFORE `turnCompleteMsg` (workflow_graph.go waits
   on that order), and `providerExitedMsg` + channel close on shutdown.
   `agentReportsMsg` opens a turn the session started itself to hand the
-  model finished background agents' reports (`pendingAgentReports`, see
+  model finished sub-agents' reports (`pendingAgentReports`, see
   `.claude/rules/tools.md`); the tab renders it as a `●` notice.
 - `EngineEventToTeaMsg` (event_adapter.go) turns `engine.EngineEvent`s
   into those messages; `TUIInteractionHandler` (interaction_adapter.go)
@@ -588,7 +632,10 @@ lockstep (`.claude/rules/issues.md`).
   agent_session.go, proc.go, proc_stream.go, coordinator.go,
   event_adapter.go, interaction_adapter.go, virtual_session.go,
   worktree.go, worktree_link.go, worktree_words.go.
-- Tool glue: agent_tools.go, agent_tools_task.go, agent_tools_bridge.go.
+- Tool glue: agent_tools.go, agent_tools_task.go (task and the agent_*
+  tools), agent_tools_bridge.go.
+- Sub-agents: subagents.go (registry, runs, delivery, sidecar),
+  subagent_view.go (rows, views, routing), jobs_panel.go (`/jobs`).
 - Issues and PRs (`.claude/rules/issues.md`): issues.go,
   issue_search.go, issue_provider.go, issue_provider_github.go,
   issue_provider_linear.go, pr_provider_github.go, mcp_linear.go,

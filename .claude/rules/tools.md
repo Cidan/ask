@@ -54,15 +54,18 @@ only rebuilds the deferred list; `s.coreTools` is fixed).
 Core today (`setupAgentSessionTools`): `read`, `write`, `edit`, `glob`,
 `grep`, `ls`, `bash`, `job_output`, `job_kill`, `fetch`, `todos`,
 `load_memory`, `preload_memory`, `decide`, `render_design`,
-`remind_todos`, `inject_tool_images`, `task`,
+`remind_todos`, `inject_tool_images`,
 `search_tools`, `invoke_tool`, `web_search`; plus the six `workflow_*`
 tools outside a workflow run, and — only during a workflow run —
 `end_turn` (the step's log-summary contract) on every step and
 `finish_workflow` on the final step (`save_artifact` / `load_artifacts`
 on every step, `WorkflowStepTools`). `end_turn` is therefore absent from
-ordinary chat turns. `task` exists only in the TUI
-(`cmd/ask/agent_tools_task.go`); `pkg/tools.CoreTools` is the same list
-without it. The `ask_user_question` and `finalized_plan` tools still
+ordinary chat turns. A tab's coding agent also gets the sub-agent tools
+`task`, `agent_send`, `agent_status`, `agent_stop`
+(`subagentParentTools`); a sub-agent session gets `agent_send` and
+`agent_status` in their peer form (`subagentPeerTools`) and no `task`. They
+exist only in the TUI (`cmd/ask/agent_tools_task.go`); `pkg/tools.CoreTools`
+is the same list without them. The `ask_user_question` and `finalized_plan` tools still
 exist in `pkg/tools/ask.go` (and their TUI aliases) but are no longer
 wired into any session's toolset.
 
@@ -90,7 +93,10 @@ reaches for the design-preview canvas while it is making visual
 decisions rather than only after a `search_tools` round-trip; flip it to
 `s.deferredBase` / the registry func to make it discovery-only), and
 `decide` (the user asked for it on the wire, so the model reaches for a
-cheap calibrated judgment while triaging instead of reading every item).
+cheap calibrated judgment while triaging instead of reading every item),
+and the sub-agent tools (`agent_send` / `agent_status` / `agent_stop` sit
+beside `task` because the user asked for the main agent to coordinate its
+sub-agents at any point, and a report wait replaces `job_output`'s).
 
 ## decide (`pkg/tools/decide.go`)
 
@@ -131,7 +137,8 @@ call's context (`engine.InnerCall`, `scope.ForCall().Context(ctx)`):
 - `queueImage` (read of an image, `render_design`, MCP image results)
   hands images to the decision model, as parts after that call's JSON,
   instead of the session's `ImageSink`.
-Refused (`decideRefused`): `decide`, `task`, `invoke_tool`, `todos`,
+Refused (`decideRefused`): `decide`, `task`, `agent_send`,
+`agent_status` (it takes reports), `agent_stop`, `invoke_tool`, `todos`,
 `write`, `edit`, `job_kill`, the workflow-control and hook tools, and any
 non-`mcp__` tool whose name has a changing verb (`create`, `edit`,
 `delete`, `run`, `install`, `index`, …). MCP tools are allowed, as they
@@ -347,8 +354,9 @@ as most of all model calls).
   / `BgTaskEndedEvent`), and the call returns that output with `job_id`
   and a `note` telling the model to answer, then `job_output` or
   `job_kill`. A result carrying `job_id` shows no exit code in the TUI
-  (`extractExitCode`). Sub-agents get no `Steering`, so their tools never
-  hand off.
+  (`extractExitCode`). A sub-agent session steers on its own gate: a
+  message from the user, its parent, or a sibling hands its own foreground
+  work off the same way.
 - Foreground `bash` results carry a `notice` (`bashNotice`) when the
   command reads or searches files through the shell
   (`filters.FileReadCommands`: grep/rg/…, `sed -n`, cat/head/tail/nl on a
@@ -357,12 +365,12 @@ as most of all model calls).
   `bashSleepNudgeSeconds` or more (`filters.LongestSleep`). Each kind is
   nudged on the first three calls of a session, then every tenth
   (`ToolEnv.shouldNudge`), so the reminder corrects a habit without
-  filling the context. `BgTaskStartedEvent` / `BgTaskEndedEvent` drive the UI.
-  The `task` tool's background mode rides the same manager as an agent
-  job (`AddAgent`, labelled `agent <name>: <description>`). A job is
-  `Delivered` once the model has its output — `job_output` on a finished
-  job, `job_kill`, or `MarkDelivered`; `UndeliveredAgents` lists the
-  agent jobs still owed (what a watcher run waits for).
+  filling the context. `BgTaskStartedEvent` (job id, the call's
+  description phrase, the command; emitted before the job's goroutine
+  starts, so it always precedes the end) / `BgTaskEndedEvent` (with the
+  exit code) drive the TUI's `bgTasks` — the status-row chip and `/jobs`.
+  Jobs are shell commands only; sub-agents are not jobs (`agent_status`
+  reads them). `JobManager.Running` lists the live ones.
 - Output passes through `ApplyBashFilter(command, raw, exitCode)`
   unless `disable_token_savings`; savings are tallied in
   `~/.config/ask/savings.json` (`RecordSavings(base, rawTokens,
@@ -482,31 +490,84 @@ Still wired, workflow-only:
 - `finish_workflow` records `PendingFinishData{Description, Artifacts}`;
   final step only.
 
-## Sub-agents (`cmd/ask/agent_tools_task.go`)
+## Sub-agents (`cmd/ask/subagents.go`, `agent_tools_task.go`)
 
-`task` runs a research sub-agent on the parent model, or a named
-definition from `<available_agents>` (`agent:` param) on its own
-provider/model and tool grants. A foreground run blocks the call until
-the sub-agent returns, on a context of its own that the turn's
-cancellation stops (`context.AfterFunc`); when the user writes and it is
-still running `tools.SteerYieldGrace` later, it is handed off to an agent
-job like a background run (`startJob` / `finishJob`) and the call
-returns the job id with `agentTaskYieldNote`. A background run (`run_in_background`) is an agent
-job; when it finishes it signals its session (`agentFinished`), and a
-chat tab's run loop, between turns only, asks `pendingAgentReports`: once
-no undelivered background agent is still running, one turn carries every
-report the model never collected (`agentReportsTurn` in `watcher_hub.go`,
-which marks them delivered) behind an `agentReportsMsg` notice. Inside a
-turn the model collects reports with `job_output`, so a report goes one
-way or the other, never both. Watcher runs (their own wait in
-`watcher_hub.go`) and workflow runs do not wake this way.
-`NewSubagentToolEnv` shares the parent's
-file tracker, jobs, and emit, with permissions skipped. Either kind works
-in the project like a tab: the project's context in its prompt
-(`engine.ProjectContext`; a named agent's own instructions head it via
-`RunOptions.AgentInstructions`), and `subagentTools` adds what every
-session gets whatever the grant — memory-aware file tools, `load_memory`,
-per-turn memory recall, and the image hook for its reads.
+A sub-agent is a session of its own — an `agentSession` started through
+the provider's `StartSession` with `ProviderSessionArgs.Subagent` set,
+`Background` (no memory extraction, no deslop), permissions skipped — not
+a one-shot `engine.Run`. The parent session's `subagentRegistry`
+(`s.subagents`, nil on a sub-agent session) owns them by label:
+`subagentLabel` makes up to three lowercase words from the call's
+`label`, else its description or prompt (`parent`/`user` reserved), and
+`add` suffixes `-2`, `-3` for uniqueness. Its session is told the label
+and protocol (`subagentPromptSection`, appended by
+`buildAgentSystemPrompt`), gets the tab's core tools without `task` plus
+`subagentPeerTools` (a named agent: `subagentTools` for its grants plus the
+peer tools), borrows the parent's MCP servers (`deferredTools` appends
+`parent.mcp.Tools()`; no manager of its own), and has its own file
+tracker, jobs, and gate. It runs on the parent's provider/model unless a
+named definition pins one.
+
+- **Runs and reports.** A run is the turns from the message that woke the
+  sub-agent until its session goes idle. The report is the last model
+  message of the run's last turn — `providerResult.Final`, which `runTurn`
+  sets on the normal and the cancel path to the text of the last model
+  event (one with no text leaves it empty), never `Result`, the join of
+  every block, so what a sub-agent writes between tool calls never reaches
+  the parent. `start`/`deliver` claim a run (`claimLocked`: gen++,
+  running, report, tool-call count, and activity reset — the count, the
+  elapsed time, and the settle line all describe one run) and count the
+  turn they queue (`queued`); the session's run loop calls
+  `turnTaken` (which skips a turn of a run being stopped) and, after
+  `runTurns`, `turnsSettled`, which settles only when nothing is queued.
+  `settleWith` closes the run's `done` channel, saves, notifies the tab,
+  and — unless a foreground call waits (`inline`) or the run was stopped —
+  wakes the parent (`agentFinished`). A stopped or interrupted run keeps
+  no report: its last message is `lastOutput` (saved as `last_output`),
+  which `agent_status` shows as `<subagent_last_output>`, never as a
+  `<subagent_report>`. `outcome` takes the report and marks
+  it delivered (saved, so a resumed parent is not handed it again).
+- **task** starts one; foreground waits on `runDone`, returns the report
+  (an error for failed/stopped), and on the user's steering after
+  `tools.SteerYieldGrace` `detach`es the run to the report path and
+  returns `agentTaskYieldNote`; the turn's cancellation stops it.
+  `run_in_background` returns the label at once.
+- **agent_send** (parent): `send` frames the message ("Message from the
+  parent agent:") and `deliver`s it — `gate.Steer` into a running turn,
+  else a new run (`queueTurn`), resuming the stored session when none is
+  live — and shows it in the sub-agent's view (`subagentInboundMsg`).
+  The peer form sends to a sibling ("Message from sub-agent X:", mirrored
+  to the tab as a `subagentNoteMsg`) or to `parent`, which `deliverToParent`
+  hands over with `gate.Inject` (no handoff of the parent's foreground
+  work) or, when idle, as a turn, and signals `inboxSignal`.
+- **agent_status** lists every sub-agent (`subagentStatusLine`), or the
+  named ones with their task and report (`subagentReportBlock`, which
+  delivers); `wait` blocks on `settledSignal` until they settle, the
+  timeout (job_output's bounds), the user's steering, a sub-agent's
+  message to the parent, or the context. The peer form lists siblings.
+  **agent_stop** `stop`s a run: interrupts the turn (one about to begin
+  interrupts itself, `stoppingRun`; a queued one is skipped) and waits
+  for it to settle as `stopped`, which owes no report.
+- **Between turns** a chat tab's run loop asks `pendingAgentReports`: once
+  every undelivered sub-agent has settled, one turn carries their reports
+  (`subagentReportsTurn`) behind an `agentReportsMsg` notice. Watcher runs
+  wait themselves (`.claude/rules/watchers.md`); workflow runs do not wake.
+- **The user** writes to a sub-agent from its view (`userSend`): framed
+  "Message from the user (sent to you directly):", and a notice for the
+  parent (`takeNotices`). Notices pending when a parent turn starts are
+  prepended to that turn's own message in `runTurn`; one that arrives
+  mid-turn is drained in `beforeModelCallback`, ahead of steered input.
+  Never append a second user content on a turn's first call: the
+  claude-code model writes each trailing user content as its own frame
+  (`drainLocked`), and the CLI defers the second as input sent mid-turn.
+- **Spend**: every model call of a sub-agent (`usageMsg.usage`) and every
+  call made on its behalf (`recordSpend`) is also recorded on the parent
+  as `spendSubagent`.
+- **Persistence**: `<parent session id>.subagents.json` beside the
+  parent's transcript (`subagentRecord`), saved on every state change. A
+  parent started with `SessionID` `load`s them, none live; a record saved
+  running restores `interrupted` and delivered. `closeAll` (parent
+  shutdown) interrupts running ones and shuts every live session down.
 
 ## MCP client (`pkg/tools/mcp*.go`)
 

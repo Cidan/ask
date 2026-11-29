@@ -102,6 +102,42 @@ func TestTurnGate_SteerSignalFiresWhileInputWaits(t *testing.T) {
 	}
 }
 
+// Injected input reaches the next model call like steered input, but never
+// fires the signal a waiting tool listens on — and a signal handed out
+// before an injected-only take still fires for the steering after it.
+func TestTurnGate_InjectQueuesWithoutSignal(t *testing.T) {
+	closed := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+	var g TurnGate
+	if g.Inject(TurnInput{Text: "idle"}) {
+		t.Fatal("an idle gate took injected input")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	g.Begin(cancel)
+	sig := g.SteerSignal()
+	if !g.Inject(TurnInput{Text: "note"}) || closed(sig) {
+		t.Fatal("Inject must queue without firing the steer signal")
+	}
+	if got := g.Take(ctx); len(got) != 1 || got[0].Text != "note" {
+		t.Fatalf("Take = %+v", got)
+	}
+	g.Steer(TurnInput{Text: "user"})
+	if !closed(sig) {
+		t.Fatal("a tool holding the signal from before the injected take must see the steering after it")
+	}
+	g.Inject(TurnInput{Text: "late"})
+	left, ok := g.End()
+	if !ok || left.Text != "user\n\nlate" {
+		t.Fatalf("End = %+v %v, want both inputs the turn never took", left, ok)
+	}
+}
+
 func TestTurnGate_ACallWhoseContextIsDoneTakesNothing(t *testing.T) {
 	var g TurnGate
 	ctx, cancel := context.WithCancel(context.Background())

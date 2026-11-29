@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
-	"iter"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/Cidan/ask/pkg/config"
 	"github.com/Cidan/ask/pkg/engine"
 	"github.com/Cidan/ask/pkg/providers"
 	"github.com/Cidan/ask/pkg/tools"
@@ -201,37 +199,6 @@ func TestRecordSpend_MetersAndLedgers(t *testing.T) {
 	}
 	entries := s.store.loadUsageLedger("s2", cwd)
 	if len(entries) != 2 || entries[0].Kind != spendDeslop || entries[1].Usage.InputTokens != 7 {
-		t.Fatalf("ledger = %+v", entries)
-	}
-}
-
-// A sub-agent's calls are the parent session's spend.
-func TestTaskTool_RecordsSubagentSpend(t *testing.T) {
-	isolateHome(t)
-	prev := engine.ModelBuilder
-	t.Cleanup(func() { engine.ModelBuilder = prev })
-	engine.ModelBuilder = func(_ context.Context, _ providers.Provider, _ config.Config, modelID string) (adkmodel.LLM, error) {
-		return &mockADKModel{name: modelID, generateFunc: func(context.Context, *adkmodel.LLMRequest, bool) iter.Seq2[*adkmodel.LLMResponse, error] {
-			return func(yield func(*adkmodel.LLMResponse, error) bool) {
-				resp := &adkmodel.LLMResponse{Content: genai.NewContentFromText("report", genai.RoleModel), FinishReason: genai.FinishReasonStop}
-				providers.AttachUsage(resp, providers.Usage{Provider: "vertex", Model: modelID, ContextTokens: 400, InputTokens: 380, OutputTokens: 20, CostUSD: 0.05, CostSource: providers.CostReported})
-				yield(resp, nil)
-			}
-		}}, nil
-	}
-
-	env, _ := newTestToolEnv(t)
-	sess := testSpendSession(t, env.Cwd, "parent")
-	sess.provider = providers.Vertex{}
-	resp := runTool(t, agentTaskTool(env, func() *agentSession { return sess }), agentTaskParams{Prompt: "find it", Description: "search"})
-	if resp.IsError {
-		t.Fatalf("task tool failed: %+v", resp)
-	}
-	if got := drainCostMsgs(sess.ch); math.Abs(got-0.05) > 1e-9 {
-		t.Fatalf("sub-agent cost on the parent meter = %v, want 0.05", got)
-	}
-	entries := sess.store.loadUsageLedger("parent", env.Cwd)
-	if len(entries) != 1 || entries[0].Kind != spendSubagent || entries[0].Usage.ContextTokens != 400 {
 		t.Fatalf("ledger = %+v", entries)
 	}
 }
