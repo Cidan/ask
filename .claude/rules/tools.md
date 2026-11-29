@@ -654,7 +654,9 @@ inferred topic to the session. The contract tests skip it by name. The
 registry set is `tools.MemoryTools`: `memory_index` (approval-gated),
 `memory_reinforce`, `memory_demote`, `memory_forget` (approval-gated).
 `WrapFileToolsWithMemory` decorates `read` / `edit` / `write` so a result
-carries a silent recall for the touched path. All of it is a no-op when
+carries a silent recall for the touched path; like every decorator, its
+`ProcessRequest` is `engine.DispatchThrough`, or ADK runs the inner tool
+and the recall never happens (`pkg/engine/CLAUDE.md`, Rules). All of it is a no-op when
 `memory.IsOpen()` is false. Detail in `pkg/memory/CLAUDE.md`.
 
 ## Runtime notes (`cmd/ask/agent_run.go`)

@@ -384,12 +384,7 @@ func (m *MemoryAwareTool) Declaration() *genai.FunctionDeclaration {
 }
 
 func (m *MemoryAwareTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
-	if rp, ok := m.Inner.(interface {
-		ProcessRequest(ctx agent.Context, req *model.LLMRequest) error
-	}); ok {
-		return rp.ProcessRequest(ctx, req)
-	}
-	return nil
+	return engine.DispatchThrough(ctx, req, m, m.Inner)
 }
 
 // WrapFileToolsWithMemory decorates read, edit, and write tools with memory recall.

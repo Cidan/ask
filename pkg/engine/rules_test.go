@@ -1,13 +1,19 @@
 package engine
 
 import (
+	"context"
 	"fmt"
-	"google.golang.org/adk/v2/agent"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Cidan/ask/pkg/config"
+	"github.com/Cidan/ask/pkg/providers"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 )
 
@@ -103,6 +109,93 @@ func (f *fakeRuleTestTool) Run(ctx agent.Context, args any) (map[string]any, err
 		return nil, err
 	}
 	return map[string]any{"content": fmt.Sprintf("%d\t%s", 1, string(data))}, nil
+}
+
+// TestContextAwareTool_ADKDispatchRunsTheWrapper drives a read call through
+// ADK's own dispatch: ADK runs whatever tool registered the name during
+// ProcessRequest, and a wrapper that only forwarded ProcessRequest left the
+// inner functiontool registered — its rules and instruction files never
+// reached a model on any provider.
+func TestContextAwareTool_ADKDispatchRunsTheWrapper(t *testing.T) {
+	isolateTestHome(t)
+	cwd := t.TempDir()
+	writeTestDoc(t, cwd, "src/api/CLAUDE.md", "SUBDIR_INSTRUCTIONS")
+	writeTestDoc(t, cwd, "src/api/handler.go", "package api\n")
+	rules := []Rule{{Path: "/r/api.md", Rel: "api.md", Paths: []string{"src/api/**/*.go"}, Body: "API_RULE_BODY"}}
+
+	type readArgs struct {
+		FilePath string `json:"file_path"`
+	}
+	type readResult struct {
+		Content string `json:"content"`
+	}
+	inner, err := functiontool.New[readArgs, readResult](functiontool.Config{Name: "read", Description: "read a file"},
+		func(_ agent.Context, a readArgs) (readResult, error) {
+			data, err := os.ReadFile(filepath.Join(cwd, a.FilePath))
+			return readResult{Content: string(data)}, err
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := WrapContextAwareTools([]Tool{inner}, cwd, rules)
+
+	req := &model.LLMRequest{}
+	if err := wrapped[0].(*ContextAwareTool).ProcessRequest(testAgentCtx(), req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Tools["read"] != wrapped[0] {
+		t.Fatalf("ADK would dispatch read to %T, not the wrapper", req.Tools["read"])
+	}
+	if n := len(req.Config.Tools); n != 1 || len(req.Config.Tools[0].FunctionDeclarations) != 1 {
+		t.Fatalf("read must be declared exactly once, got %+v", req.Config.Tools)
+	}
+
+	var second *model.LLMRequest
+	step := 0
+	origBuilder := ModelBuilder
+	ModelBuilder = func(ctx context.Context, p providers.Provider, cfg config.Config, modelID string) (model.LLM, error) {
+		return &mockLLM{name: modelID, generateFunc: func(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+			step++
+			if step == 1 {
+				return mockLLMSequence(functionCallResponse("read", map[string]any{"file_path": "src/api/handler.go"}, nil))
+			}
+			second = req
+			return mockLLMSequence(textResponse("done"))
+		}}, nil
+	}
+	defer func() { ModelBuilder = origBuilder }()
+
+	if _, err := Run(context.Background(), RunOptions{Prompt: "read it", Cwd: cwd, Provider: "vertex", Tools: wrapped}); err != nil {
+		t.Fatal(err)
+	}
+	if second == nil {
+		t.Fatal("the model never saw the tool result")
+	}
+	var got string
+	for _, c := range second.Contents {
+		for _, p := range c.Parts {
+			if p.FunctionResponse != nil && p.FunctionResponse.Name == "read" {
+				got, _ = ToolResultText(p.FunctionResponse.Response)
+			}
+		}
+	}
+	for _, want := range []string{"package api", "API_RULE_BODY", "SUBDIR_INSTRUCTIONS"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the read result the model got lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestDispatchThrough_PacksAWrapperOverAToolWithoutProcessRequest(t *testing.T) {
+	cwd := t.TempDir()
+	wrapped := WrapContextAwareTools([]Tool{&fakeRuleTestTool{cwd: cwd}}, cwd, nil)[0].(*ContextAwareTool)
+	req := &model.LLMRequest{}
+	if err := wrapped.ProcessRequest(testAgentCtx(), req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Tools["read"] != wrapped || req.Config == nil || len(req.Config.Tools) != 1 || req.Config.Tools[0].FunctionDeclarations[0].Name != "read" {
+		t.Fatalf("the wrapper must register and declare itself: tools=%v config=%+v", req.Tools, req.Config)
+	}
 }
 
 func TestWrapContextAwareTools_JITInjectionAndDedup(t *testing.T) {
