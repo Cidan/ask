@@ -198,8 +198,10 @@ TUI also reads `env.PendingFinishData` as a backup before `Finish`.
   handlers simply don't push those items into `m.transcript` (the
   source of truth that `projectHistory` renders from). Tab titling
   is skipped.
-- `workflowTabHandleKey`: `ActionTabClose` closes; scroll keys reach the
-  viewport; Enter on a finished run restores the snapshot
+- `workflowTabHandleKey`: `ActionTabClose` closes; unmodified Up/Down,
+  PgUp/PgDn (half a page), Home/End scroll the chat (`chatView` takes no
+  keys, and letters such as j/k/g must reach the composer); Enter on a
+  finished run restores the snapshot
   (`restoreSupplantedTab`, the step log stays in history) or closes a
   dedicated tab; everything else goes to `updateInput` so the user can
   queue text for the running step.

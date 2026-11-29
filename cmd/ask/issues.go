@@ -1120,8 +1120,8 @@ func updateIssueScreenKey(m model, msg tea.KeyPressMsg, screen screenID) (model,
 	}
 	// Issues only: the triage prompt's caveat about user reports does
 	// not fit a pull request.
-	if screen == screenIssues && msg.Mod == 0 && msg.Code == 't' {
-		return m.triageIssueInNewTab()
+	if screen == screenIssues && msg.Code == 't' && (msg.Mod == 0 || msg.Mod == tea.ModShift) {
+		return m.triageIssueInNewTab(msg.Mod == tea.ModShift)
 	}
 	v, cmd, handled := s.view.updateKey(s, msg)
 	if handled {
@@ -1315,9 +1315,10 @@ func (m model) dispatchIssueWorkflow(screen screenID) (model, tea.Cmd, bool) {
 }
 
 // triageIssueInNewTab opens a new ask tab in this tab's cwd whose first
-// turn asks the agent to triage the issue in focus. The screen handler
-// always treats `t` as consumed.
-func (m model) triageIssueInNewTab() (model, tea.Cmd, bool) {
+// turn asks the agent to triage the issue in focus; with draft (`T`) the
+// prompt waits in the new tab's composer, followed by a blank line for
+// the user's notes. The screen handler always treats `t`/`T` as consumed.
+func (m model) triageIssueInNewTab(draft bool) (model, tea.Cmd, bool) {
 	s := m.issueStateForScreen(screenIssues)
 	if s == nil {
 		return m, nil, true
@@ -1333,7 +1334,10 @@ func (m model) triageIssueInNewTab() (model, tea.Cmd, bool) {
 	if err != nil {
 		return m, m.toast.show("could not resolve issue ref: " + err.Error()), true
 	}
-	req := openPromptTabMsg{cwd: m.cwd, prompt: issueTriagePrompt(ref)}
+	req := openPromptTabMsg{cwd: m.cwd, prompt: issueTriagePrompt(ref), draft: draft}
+	if draft {
+		req.prompt += "\n\n"
+	}
 	return m, func() tea.Msg { return req }, true
 }
 
@@ -1724,6 +1728,7 @@ func (v *issueDetailView) hint() string {
 		"pgup/pgdn page",
 		"f run workflow",
 		"t triage",
+		"T edit triage prompt",
 		"esc/backspace back",
 		keyClause(ActionScreenAsk, "back to ask"),
 	))
@@ -2289,7 +2294,7 @@ func (v *kanbanIssueView) hintFor(s *issuesState) string {
 	}
 	commonTail := []string{"f run workflow"}
 	if s != nil && s.screen == screenIssues {
-		commonTail = append(commonTail, "t triage")
+		commonTail = append(commonTail, "t triage", "T edit triage prompt")
 	}
 	commonTail = append(commonTail,
 		"/ search",
@@ -2317,7 +2322,8 @@ func (v *kanbanIssueView) hint() string {
 }
 
 func (v *kanbanIssueView) updateKey(s *issuesState, msg tea.KeyPressMsg) (issueView, tea.Cmd, bool) {
-	if msg.Mod != 0 {
+	shiftG := msg.Mod == tea.ModShift && msg.Code == 'g'
+	if msg.Mod != 0 && !shiftG {
 		return v, nil, false
 	}
 	// Selection is screen-relative on kanban; any nav key drops the
@@ -2401,15 +2407,16 @@ func (v *kanbanIssueView) updateKey(s *issuesState, msg tea.KeyPressMsg) (issueV
 		v.ensureCursorVisible()
 		return v, v.maybeFetchVisibleWork(s), true
 	case 'g':
+		if shiftG {
+			if v.selColIdx < len(v.columns) {
+				v.selRowIdx = max(0, len(v.columns[v.selColIdx].loaded)-1)
+			}
+			v.ensureCursorVisible()
+			return v, v.maybeFetchVisibleWork(s), true
+		}
 		v.selRowIdx = 0
 		v.ensureCursorVisible()
 		return v, nil, true
-	case 'G':
-		if v.selColIdx < len(v.columns) {
-			v.selRowIdx = max(0, len(v.columns[v.selColIdx].loaded)-1)
-		}
-		v.ensureCursorVisible()
-		return v, v.maybeFetchVisibleWork(s), true
 	}
 	return v, nil, true
 }
@@ -2476,7 +2483,7 @@ func isKanbanNavForState(s *issuesState, carrying bool, msg tea.KeyPressMsg) boo
 	case tea.KeyUp, tea.KeyDown, tea.KeyLeft, tea.KeyRight,
 		tea.KeyTab, tea.KeyEnter, tea.KeyEsc,
 		tea.KeyPgUp, tea.KeyPgDown,
-		'h', 'j', 'k', 'l', 'g', 'G':
+		'h', 'j', 'k', 'l', 'g':
 		return true
 	case ' ':
 		return carrying || (s != nil && s.provider != nil && s.provider.SupportsCarry())

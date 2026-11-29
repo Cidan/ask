@@ -34,7 +34,13 @@ func newScrollTestState(t *testing.T, total, visible int) (*issuesState, *kanban
 // printables and named keys.
 func pressKanban(t *testing.T, s *issuesState, v *kanbanIssueView, code rune) {
 	t.Helper()
-	msg := tea.KeyPressMsg{Code: code}
+	pressKanbanMsg(t, s, v, tea.KeyPressMsg{Code: code})
+}
+
+// pressKanbanMsg dispatches a full key message, for keys whose
+// modifiers matter (shiftG).
+func pressKanbanMsg(t *testing.T, s *issuesState, v *kanbanIssueView, msg tea.KeyPressMsg) {
+	t.Helper()
 	if _, _, handled := v.updateKey(s, msg); !handled {
 		t.Fatalf("kanban handler dropped key %v", msg)
 	}
@@ -197,7 +203,7 @@ func TestKanban_PageDownClampsAtLastRow(t *testing.T) {
 // by visible-1, leaving yOffset put because the cursor stays inside.
 func TestKanban_PageUpFromBottomLandsAtTopOfViewport(t *testing.T) {
 	s, v, _ := newScrollTestState(t, 50, 10)
-	pressKanbanKey(t, s, v, 'G')
+	pressKanbanMsg(t, s, v, shiftG)
 	if v.selRowIdx != 49 || v.columns[0].yOffset != 40 {
 		t.Fatalf("setup: selRowIdx=%d yOffset=%d want 49/40", v.selRowIdx, v.columns[0].yOffset)
 	}
@@ -294,7 +300,7 @@ func TestKanban_GAndCapitalGSnapToEdges(t *testing.T) {
 	if v.selRowIdx != 0 || v.columns[0].yOffset != 0 {
 		t.Errorf("g should snap to top: selRowIdx=%d yOffset=%d", v.selRowIdx, v.columns[0].yOffset)
 	}
-	pressKanban(t, s, v, 'G')
+	pressKanbanMsg(t, s, v, shiftG)
 	if v.selRowIdx != 49 {
 		t.Errorf("G should snap to last row: selRowIdx=%d want 49", v.selRowIdx)
 	}
@@ -476,7 +482,7 @@ func TestKanban_TabClampsTargetColumnYOffsetWhenStale(t *testing.T) {
 // viewport doesn't run off the end of col.loaded.
 func TestKanban_ResizeShrinksClampsViewport(t *testing.T) {
 	s, v, _ := newScrollTestState(t, 50, 10)
-	pressKanban(t, s, v, 'G')
+	pressKanbanMsg(t, s, v, shiftG)
 	if v.columns[0].yOffset != 40 {
 		t.Fatalf("setup: yOffset=%d want 40", v.columns[0].yOffset)
 	}
@@ -495,7 +501,7 @@ func TestKanban_ResizeShrinksClampsViewport(t *testing.T) {
 // yOffset must collapse to 0 since maxOff = max(0, len-visible) = 0.
 func TestKanban_ResizeGrowsBeyondColumnPullsOffsetToZero(t *testing.T) {
 	s, v, _ := newScrollTestState(t, 30, 10)
-	pressKanban(t, s, v, 'G')
+	pressKanbanMsg(t, s, v, shiftG)
 	if v.columns[0].yOffset == 0 {
 		t.Fatalf("setup: yOffset should be non-zero (got 0)")
 	}
@@ -560,7 +566,7 @@ func TestKanban_WheelUpDoesNotScrollViewportWhileCursorInside(t *testing.T) {
 // fetch.
 func TestKanban_ChunkAppendDoesNotResetYOffset(t *testing.T) {
 	s, v, _ := newScrollTestState(t, 30, 10)
-	pressKanban(t, s, v, 'G')
+	pressKanbanMsg(t, s, v, shiftG)
 	scrolledOff := v.columns[0].yOffset
 	if scrolledOff == 0 {
 		t.Fatalf("setup: yOffset should be non-zero")
@@ -678,7 +684,7 @@ func TestKanban_CarryActivationBoundsClampedNotCursorClamped(t *testing.T) {
 // stored offset (e.g. a search filter trimmed the column).
 func TestKanban_ClampSelectionRescuesYOffsetAfterColumnShrinks(t *testing.T) {
 	s, v, _ := newScrollTestState(t, 50, 10)
-	pressKanban(t, s, v, 'G')
+	pressKanbanMsg(t, s, v, shiftG)
 	if v.columns[0].yOffset == 0 {
 		t.Fatalf("setup: yOffset should be at the bottom")
 	}

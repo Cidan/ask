@@ -1473,13 +1473,10 @@ func TestUpdate_PasteMsgInShellModeWhileRunningAppendsToInput(t *testing.T) {
 	}
 }
 
-// Workflow tabs replace the composer with a status banner — the
-// textarea is not rendered, so a forwarded paste lands invisibly.
-// workflowTabHandleKey absorbs typed keystrokes for the same reason;
-// PasteMsg must match. Covers both busy (mid-step) and idle
-// (chain finished) so a closed/cancelled workflow tab can't suddenly
-// start collecting paste either.
-func TestUpdate_PasteMsgOnWorkflowTabIsAbsorbed(t *testing.T) {
+// A workflow tab shows the composer and typed keys reach it to steer the
+// running step; a paste must reach it the same way, mid-step and after
+// the chain finished.
+func TestUpdate_PasteMsgOnWorkflowTabReachesComposer(t *testing.T) {
 	cases := []struct {
 		name string
 		busy bool
@@ -1501,9 +1498,9 @@ func TestUpdate_PasteMsgOnWorkflowTabIsAbsorbed(t *testing.T) {
 
 			m2, _ := runUpdate(t, m, tea.PasteMsg{Content: "tail"})
 
-			if m2.input.Value() != "staged " {
-				t.Errorf("paste on workflow tab must be absorbed: got %q want %q",
-					m2.input.Value(), "staged ")
+			if m2.input.Value() != "staged tail" {
+				t.Errorf("paste on workflow tab must reach the composer: got %q want %q",
+					m2.input.Value(), "staged tail")
 			}
 		})
 	}

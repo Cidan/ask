@@ -219,7 +219,7 @@ func TestCarry_JKEnterAbsorbedDuringCarry(t *testing.T) {
 	for _, key := range []tea.Key{
 		{Code: 'j'}, {Code: 'k'}, {Code: tea.KeyDown}, {Code: tea.KeyUp},
 		{Code: tea.KeyPgUp}, {Code: tea.KeyPgDown},
-		{Code: 'g'}, {Code: 'G'}, {Code: tea.KeyEnter},
+		{Code: 'g'}, tea.Key(shiftG), {Code: tea.KeyEnter},
 	} {
 		next, cmd, handled := f.view.updateKey(f.state, tea.KeyPressMsg(key))
 		if !handled {

@@ -128,22 +128,19 @@ func TestIssues_DownArrowMovesKanbanRowCursor(t *testing.T) {
 	}
 }
 
+// shiftG is Shift+G as the terminal decoder delivers it: the lowercase
+// code plus the Shift modifier, never Code 'G'.
+var shiftG = tea.KeyPressMsg{Code: 'g', ShiftedCode: 'G', Text: "G", Mod: tea.ModShift}
+
 func TestIssues_GotoTopAndBottom(t *testing.T) {
 	m := enterIssuesScreen(t)
-	v, ok := m.issues.view.(*kanbanIssueView)
-	if !ok {
-		t.Fatalf("default view is not a kanbanIssueView: %T", m.issues.view)
-	}
-	if len(v.columns) == 0 {
-		t.Skipf("no columns to navigate")
+	if !focusKanbanColumnWithRows(t, &m, 2) {
+		t.Skip("no kanban column has >= 2 issues in the seed dataset")
 	}
 	// G → bottom row of focused column
-	m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: 'G'})
-	v = m.issues.view.(*kanbanIssueView)
+	m, _ = runUpdate(t, m, shiftG)
+	v := m.issues.view.(*kanbanIssueView)
 	wantBottom := len(v.columns[v.selColIdx].loaded) - 1
-	if wantBottom < 0 {
-		wantBottom = 0
-	}
 	if v.selRowIdx != wantBottom {
 		t.Errorf("after G row=%d want %d", v.selRowIdx, wantBottom)
 	}
@@ -625,55 +622,70 @@ func TestIssueScreens_OwnKeyTogglesBackToAsk(t *testing.T) {
 	}
 }
 
+var (
+	triageKey      = tea.KeyPressMsg{Code: 't', Text: "t"}
+	triageDraftKey = tea.KeyPressMsg{Code: 't', ShiftedCode: 'T', Text: "T", Mod: tea.ModShift}
+)
+
 // t on an issue, from its board card or its detail view, asks the app
 // for a new tab in this tab's cwd whose first turn is the triage prompt
-// for that issue.
+// for that issue. Shift+T asks for the same tab with the prompt as an
+// unsent draft, a blank line after it for the user's notes.
 func TestIssues_TriageKeyRequestsPromptTab(t *testing.T) {
-	for _, openDetail := range []bool{false, true} {
-		m := enterIssuesScreen(t)
-		m.cwd = "/work/proj"
-		if openDetail {
-			m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
-		}
-		it, ok := focusedIssue(m.issues.view)
-		if !ok {
-			t.Fatalf("setup: no focused issue (detail=%v)", openDetail)
-		}
-		m, cmd := runUpdate(t, m, tea.KeyPressMsg{Code: 't', Text: "t"})
-		if m.screen != screenIssues {
-			t.Errorf("detail=%v: t should leave this tab on the board, got %v", openDetail, m.screen)
-		}
-		if cmd == nil {
-			t.Fatalf("detail=%v: t on an issue should request a tab", openDetail)
-		}
-		req, ok := cmd().(openPromptTabMsg)
-		if !ok {
-			t.Fatalf("detail=%v: t produced %T, want openPromptTabMsg", openDetail, cmd())
-		}
-		want := fmt.Sprintf("Please take a look at issue fake/project#%d on fake and triage the next steps. "+
-			"Note that not all issues are valid, and a user report might be wrong, "+
-			"so make sure your investigation takes this into account.", it.number)
-		if req.cwd != "/work/proj" || req.prompt != want {
-			t.Errorf("detail=%v: request = %+v, want cwd /work/proj and prompt %q", openDetail, req, want)
+	for _, key := range []tea.KeyPressMsg{triageKey, triageDraftKey} {
+		draft := key.Mod == tea.ModShift
+		for _, openDetail := range []bool{false, true} {
+			m := enterIssuesScreen(t)
+			m.cwd = "/work/proj"
+			if openDetail {
+				m, _ = runUpdate(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+			}
+			it, ok := focusedIssue(m.issues.view)
+			if !ok {
+				t.Fatalf("setup: no focused issue (detail=%v)", openDetail)
+			}
+			m, cmd := runUpdate(t, m, key)
+			if m.screen != screenIssues {
+				t.Errorf("%s detail=%v: the key should leave this tab on the board, got %v", key.Text, openDetail, m.screen)
+			}
+			if cmd == nil {
+				t.Fatalf("%s detail=%v: the key on an issue should request a tab", key.Text, openDetail)
+			}
+			req, ok := cmd().(openPromptTabMsg)
+			if !ok {
+				t.Fatalf("%s detail=%v: produced %T, want openPromptTabMsg", key.Text, openDetail, cmd())
+			}
+			want := fmt.Sprintf("Please take a look at issue fake/project#%d on fake and triage the next steps. "+
+				"Note that not all issues are valid, and a user report might be wrong, "+
+				"so make sure your investigation takes this into account.", it.number)
+			if draft {
+				want += "\n\n"
+			}
+			if req.cwd != "/work/proj" || req.prompt != want || req.draft != draft {
+				t.Errorf("%s detail=%v: request = %+v, want cwd /work/proj, draft %v, prompt %q",
+					key.Text, openDetail, req, draft, want)
+			}
 		}
 	}
 }
 
-// Without a single issue in focus (mid-carry) t does nothing, and the
-// PR screen does not take t at all.
+// Without a single issue in focus (mid-carry) neither t nor Shift+T does
+// anything, and the PR screen takes neither.
 func TestIssues_TriageKeyNeedsAFocusedIssue(t *testing.T) {
-	m := enterIssuesScreen(t)
-	m.issues.view.(*kanbanIssueView).carry.active = true
-	if _, cmd := runUpdate(t, m, tea.KeyPressMsg{Code: 't', Text: "t"}); cmd != nil {
-		if _, ok := cmd().(openPromptTabMsg); ok {
-			t.Error("t while carrying a card must not open a triage tab")
+	for _, key := range []tea.KeyPressMsg{triageKey, triageDraftKey} {
+		m := enterIssuesScreen(t)
+		m.issues.view.(*kanbanIssueView).carry.active = true
+		if _, cmd := runUpdate(t, m, key); cmd != nil {
+			if _, ok := cmd().(openPromptTabMsg); ok {
+				t.Errorf("%s while carrying a card must not open a triage tab", key.Text)
+			}
 		}
-	}
 
-	m = enterPRsScreen(t, newFakeMergerIssueProvider(), issue{number: 7, title: "Fix auth", status: "open"})
-	if _, cmd := runUpdate(t, m, tea.KeyPressMsg{Code: 't', Text: "t"}); cmd != nil {
-		if _, ok := cmd().(openPromptTabMsg); ok {
-			t.Error("t on the PR screen must not open a triage tab")
+		m = enterPRsScreen(t, newFakeMergerIssueProvider(), issue{number: 7, title: "Fix auth", status: "open"})
+		if _, cmd := runUpdate(t, m, key); cmd != nil {
+			if _, ok := cmd().(openPromptTabMsg); ok {
+				t.Errorf("%s on the PR screen must not open a triage tab", key.Text)
+			}
 		}
 	}
 }

@@ -502,7 +502,8 @@ func (a app) openTab() (tea.Model, tea.Cmd) {
 }
 
 // openPromptTab opens a tab in req.cwd, as Ctrl+T would from there, and
-// sends req.prompt as its first turn.
+// sends req.prompt as its first turn, or with req.draft types it into
+// the composer unsent.
 func (a app) openPromptTab(req openPromptTabMsg) (tea.Model, tea.Cmd) {
 	if req.cwd != "" {
 		_ = os.Chdir(req.cwd)
@@ -513,7 +514,11 @@ func (a app) openPromptTab(req openPromptTabMsg) (tea.Model, tea.Cmd) {
 	if na.indexOfTab(id) < 0 {
 		return na, openCmd
 	}
-	sent, sendCmd := na.dispatchByTabID(id, submitPromptMsg{tabID: id, text: req.prompt})
+	var first tea.Msg = submitPromptMsg{tabID: id, text: req.prompt}
+	if req.draft {
+		first = draftPromptMsg{tabID: id, text: req.prompt}
+	}
+	sent, sendCmd := na.dispatchByTabID(id, first)
 	return sent, tea.Batch(openCmd, sendCmd)
 }
 
