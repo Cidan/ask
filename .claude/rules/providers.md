@@ -281,9 +281,17 @@ implement `ModelLister`.
   plus `~/.gemini/antigravity-cli/brain/<id>/`, which clean leaves — so
   other sessions and other ask processes are untouched; the private dir
   (agent, `agy.log`, attachments) is removed. A killed ask orphans its
-  child until agy sees stdin EOF. **Backend filter:** Google's backend
-  answers some prompt text with a disguised `RESOURCE_EXHAUSTED` (429)
-  that agy retries forever — the dual-use sentence of `AgentCoderPrompt`
+  child until agy sees stdin EOF. **Failures:** agy retries a failing
+  model call itself — nine attempts over about two minutes, each an
+  `error_message` step with no text — then ends the turn with an `ERROR`
+  result. `agyResultError` returns `agyError`, whose `Transient()` is
+  false: `retryingModel` retries a transient error without bound, and an
+  agy error's text ("RESOURCE_EXHAUSTED (code 429)") reads as transient,
+  so each retry ran agy's two minutes again and the turn never ended. A
+  `RESOURCE_EXHAUSTED` error names both causes: a used-up quota (`agy -p
+  /quota`), or content the backend refuses to serve. **Backend filter:**
+  Google's backend answers some prompt text with that disguised
+  `RESOURCE_EXHAUSTED` — the dual-use sentence of `AgentCoderPrompt`
   spells out "command-and-control" for that reason
   (`TestAgentCoderPrompt_PassesAntigravitysFilter`). Seams:
   `AntigravityStart` (a fake `AntigravityProcess`; `fakeAgy` in
@@ -410,7 +418,9 @@ retry without a bound, backoff from `config.AgentRetryOptions` capped at
 error. 400/401/403/404, bad key, context-length errors, and unknown
 errors surface at once. A retry only happens before any content was
 streamed. `isTransientError` is the one classifier — extend it, do not
-add retry loops elsewhere.
+add retry loops elsewhere. An error that implements `Transient() bool`
+decides for itself ahead of the text rules: a provider whose backend
+already retried (Antigravity's `agyError`) reports its failure as final.
 
 ## Model metadata
 

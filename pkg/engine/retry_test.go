@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"testing"
 	"time"
@@ -199,5 +200,30 @@ func TestCloseModel_NoOpForPlainModel(t *testing.T) {
 	// A model with no Close must not panic and must return nil.
 	if err := CloseModel(&scriptedModel{}); err != nil {
 		t.Errorf("CloseModel on a non-closer = %v, want nil", err)
+	}
+}
+
+type declaredErr struct {
+	msg       string
+	transient bool
+}
+
+func (e declaredErr) Error() string   { return e.msg }
+func (e declaredErr) Transient() bool { return e.transient }
+
+// TestIsTransientError_AnErrorCanDeclareItself proves an error that says
+// whether it is transient wins over its text: agy reports a 429 it already
+// retried as final, and a provider can mark an unclassified failure as worth
+// retrying.
+func TestIsTransientError_AnErrorCanDeclareItself(t *testing.T) {
+	final := declaredErr{msg: "antigravity: failed (RESOURCE_EXHAUSTED (code 429))", transient: false}
+	if isTransientError(final) || isTransientError(fmt.Errorf("step: %w", final)) {
+		t.Fatal("an error declaring itself not transient must not be retried, whatever its text")
+	}
+	if !isTransientError(declaredErr{msg: "something odd", transient: true}) {
+		t.Fatal("an error declaring itself transient must be retried")
+	}
+	if !isTransientError(errors.New("HTTP 429 too many requests")) {
+		t.Fatal("an undeclared error is still classified by its text")
 	}
 }

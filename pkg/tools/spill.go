@@ -6,14 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Cidan/ask/pkg/tools/filters"
 )
 
 // SpillDirEnv overrides the spill directory (tests, sandboxes).
 const SpillDirEnv = "ASK_SPILL_DIR"
-
-// SpillThreshold is the raw-output size past which a lossy filter result
-// spills the untouched bytes to a file for recovery.
-const SpillThreshold = 30 * 1024
 
 // SpillPruneAge is how long spilled files live before the next spill
 // opportunistically deletes them.
@@ -48,12 +46,12 @@ func SpillRaw(command, raw string) (path string, lines int, err error) {
 }
 
 // spillIfLossy returns the recovery path and line count for raw when the
-// filter was lossy — the visible output is shorter than the raw bytes —
-// and raw is large enough to be worth recovering. It returns empty on a
-// non-lossy result or any spill error: recovery is best-effort and never
-// fails the tool call.
+// filter dropped a line of it (droppedLines), whatever raw's size: a 1,001-line
+// output loses 1 line to the line cap. It returns empty when nothing was
+// dropped, and on any spill error: recovery is best-effort and never fails
+// the tool call.
 func spillIfLossy(command, raw, visible string) (path string, lines int) {
-	if len(raw) <= SpillThreshold || len(visible) >= len(raw) {
+	if !droppedLines(raw, visible) {
 		return "", 0
 	}
 	path, lines, err := SpillRaw(command, raw)
@@ -61,6 +59,31 @@ func spillIfLossy(command, raw, visible string) (path string, lines int) {
 		return "", 0
 	}
 	return path, lines
+}
+
+// droppedLines reports whether visible leaves out a line raw has, beyond
+// what the filters only reformat: escape codes, trailing whitespace, and
+// blank lines. A line the filters cut, summarize, or collapse into a
+// repeat count counts as dropped.
+func droppedLines(raw, visible string) bool {
+	if len(visible) >= len(raw) {
+		return false
+	}
+	shown := map[string]int{}
+	for _, l := range strings.Split(filters.StripANSI(visible), "\n") {
+		shown[strings.TrimRight(l, " \t\r")]++
+	}
+	for _, l := range strings.Split(filters.StripANSI(raw), "\n") {
+		l = strings.TrimRight(l, " \t\r")
+		if l == "" {
+			continue
+		}
+		if shown[l] == 0 {
+			return true
+		}
+		shown[l]--
+	}
+	return false
 }
 
 // MaybeSpill records the recovery path on a BashResult when its visible

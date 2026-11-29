@@ -426,8 +426,10 @@ as most of all model calls).
   key. New long-tail commands are a new `Rule` in `rules.go`; complex
   aggregation is a new `Filter` in its own file, registered ahead of the
   rules.
-- **Raw-output recovery** (`pkg/tools/spill.go`): when filtering is lossy
-  and the raw exceeds `SpillThreshold` (30 KB) it spills to
+- **Raw-output recovery** (`pkg/tools/spill.go`): when the visible output
+  leaves out a line the raw had (`droppedLines`: a line cut, summarized,
+  or collapsed into a repeat count; escape codes, trailing whitespace, and
+  blank lines do not count), at any size, the raw spills to
   `$TMPDIR/ask-spill/` (`SpillRaw`; `ASK_SPILL_DIR` overrides for tests;
   pruned after 7 days). `BashResult`/`JobOutputResult` carry
   `raw_path`/`raw_lines` (`MaybeSpill` / `spillIfLossy`), and the read

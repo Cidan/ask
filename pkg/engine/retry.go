@@ -120,13 +120,20 @@ func retryBackoff(initial time.Duration, factor float64, attempt int) time.Durat
 }
 
 // isTransientError reports whether a model-call error is worth retrying.
-// OpenRouter reports transient upstream failures as an HTTP 400 whose body
+// An error that implements Transient() bool decides for itself — a provider
+// whose backend already retried (agy) reports a final failure as not
+// transient, whatever its text says. OpenRouter reports transient upstream
+// failures as an HTTP 400 whose body
 // is "Provider returned error", so that wrapper is transient even though a
 // bare 400 (a genuinely malformed request) is not. Unknown errors default
 // to non-transient so an unclassified failure surfaces instead of hanging.
 func isTransientError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
+	}
+	var declared interface{ Transient() bool }
+	if errors.As(err, &declared) {
+		return declared.Transient()
 	}
 	s := strings.ToLower(err.Error())
 

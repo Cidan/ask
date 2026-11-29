@@ -99,7 +99,9 @@ Related: `.claude/rules/tools.md`, `.claude/rules/providers.md`,
   `UI.Retry.BackoffFactor`) clamped to `retryMaxDelay` (30s). Transient:
   429, 5xx, overload, timeout, connection errors, OpenRouter's "Provider
   returned error". Hard: 400/401/403/404, invalid key, context length,
-  `invalid_request`, anything unclassified. After content streamed, the
+  `invalid_request`, anything unclassified. An error implementing
+  `Transient() bool` overrides the text rules (Antigravity's `agyError`
+  is never transient: agy already retried). After content streamed, the
   error surfaces as-is.
 - `RunnerBuilder` (swappable): `runner.New` with `AppName: "ask"`,
   `AutoCreateSession`, `MemoryService` = `pkgmemory.Default()` when open

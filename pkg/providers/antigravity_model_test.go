@@ -986,3 +986,35 @@ func TestAntigravityModel_FitsToolResultsToAgy(t *testing.T) {
 		t.Fatal("Close must remove saved results with the private dir")
 	}
 }
+
+// TestAntigravityModel_AgyFailuresAreFinal proves a turn agy failed after its
+// own retries (a 429 it retried nine times) comes back as an error ask's
+// retry wrapper does not retry, with the two causes of RESOURCE_EXHAUSTED.
+func TestAntigravityModel_AgyFailuresAreFinal(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		for range 9 {
+			c.step(map[string]any{"step_type": "error_message", "state": "DONE"})
+		}
+		c.failed("RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).")
+	})
+	_ = f
+	m := newTestAgyModel(t)
+	out := runAgyStep(t, m, agyRequest("s", nil, userContent("hi")), false)
+	if out.err == nil {
+		t.Fatal("a failed turn must surface its error")
+	}
+	for _, want := range []string{"RESOURCE_EXHAUSTED (code 429)", "agy -p /quota", "refuses the prompt's content"} {
+		if !strings.Contains(out.err.Error(), want) {
+			t.Errorf("error %q lacks %q", out.err, want)
+		}
+	}
+	var declared interface{ Transient() bool }
+	if !errors.As(out.err, &declared) || declared.Transient() {
+		t.Fatal("the error must declare itself not transient, or ask's retry wrapper restarts agy's retries without end")
+	}
+	for _, r := range []*agResult{{Status: "ERROR", Error: "boom"}, {Status: "ERROR", FinishedReason: "error"}, {Status: "CANCELLED"}} {
+		if !errors.As(agyResultError(r), &declared) || declared.Transient() {
+			t.Errorf("agyResultError(%+v) must not be transient", r)
+		}
+	}
+}

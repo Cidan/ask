@@ -673,14 +673,25 @@ func agyExitError(conn *agyConn) error {
 	return errAgyExited
 }
 
+// agyError is a turn agy failed. agy retries a failing model call itself
+// (nine attempts over about two minutes), so none is transient to ask: ask's
+// retry wrapper retries a transient error without end, and every retry would
+// run agy's attempts again.
+type agyError struct{ msg string }
+
+func (e agyError) Error() string   { return e.msg }
+func (e agyError) Transient() bool { return false }
+
 func agyResultError(r *agResult) error {
 	switch {
+	case strings.Contains(r.Error, "RESOURCE_EXHAUSTED"):
+		return agyError{msg: "antigravity: " + r.Error + " The account's quota is used up (`agy -p /quota` shows it), or the backend refuses the prompt's content."}
 	case r.Error != "":
-		return fmt.Errorf("antigravity: %s", r.Error)
+		return agyError{msg: "antigravity: " + r.Error}
 	case r.FinishedReason != "":
-		return fmt.Errorf("antigravity: the turn ended early (%s)", r.FinishedReason)
+		return agyError{msg: fmt.Sprintf("antigravity: the turn ended early (%s)", r.FinishedReason)}
 	default:
-		return fmt.Errorf("antigravity: the turn failed (%s)", r.Status)
+		return agyError{msg: fmt.Sprintf("antigravity: the turn failed (%s)", r.Status)}
 	}
 }
 
