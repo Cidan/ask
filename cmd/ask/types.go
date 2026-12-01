@@ -386,13 +386,24 @@ type focusTabMsg struct {
 }
 
 // openPromptTabMsg asks the app layer to open a new tab in cwd and send
-// prompt as that tab's first turn (the issue screen's `t` triage). With
-// draft set, prompt is typed into the new tab's composer unsent instead
-// (`T`, triage with the user's notes).
+// prompt as that tab's first turn (the issue screen's `t` triage) while
+// originTabID stays on screen. With draft set, prompt is typed into the
+// new tab's composer unsent instead and the new tab takes the screen
+// (`T`, triage with the user's notes). With issue set, the new tab is
+// bound to that issue, and a tab already bound to it is focused instead
+// of opening another.
 type openPromptTabMsg struct {
-	cwd    string
-	prompt string
-	draft  bool
+	cwd         string
+	prompt      string
+	draft       bool
+	originTabID int
+	issue       *triageIssue
+}
+
+// triageIssue is the issue a triage tab was opened for.
+type triageIssue struct {
+	ref   issueRef
+	title string
 }
 
 // submitPromptMsg sends text as a user turn in the addressed tab, as if
@@ -854,6 +865,20 @@ type model struct {
 	// about: seeded by the title call, then steered by each turn's
 	// recall and extraction (tabTopicMsg). Shown after the title.
 	tabTopic string
+	// triageIssue binds a tab the issue screen's `t` opened to its issue:
+	// the sidebar card names the issue, the kanban card shows the tab's
+	// state, and `t` on the issue focuses this tab. /new and /clear drop it.
+	triageIssue *triageIssue
+
+	// unreadAt is when a turn ended on this tab, until the user has seen
+	// the tab; zero otherwise. app.trackAttention clears it on the active
+	// tab after every message.
+	unreadAt time.Time
+	// inputWaitSince is when needsUserInput last became true; zero while
+	// it is false. inputWaitSeen records that the tab was on screen during
+	// that wait. app.trackAttention maintains both.
+	inputWaitSince time.Time
+	inputWaitSeen  bool
 
 	finalizedPlan                  string
 	finalizedPlanWorkflow          string

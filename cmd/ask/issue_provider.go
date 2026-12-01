@@ -45,6 +45,16 @@ func (r issueRef) Display() string {
 	return fmt.Sprintf("%s%s%d", r.Project, sep, r.Number)
 }
 
+// Short is the reference as the tracker writes it inside its project:
+// "#42" for the "#" separator, else Display ("ENG-42"), because a Linear
+// number without its team key is ambiguous.
+func (r issueRef) Short() string {
+	if r.Separator == "" || r.Separator == "#" {
+		return fmt.Sprintf("#%d", r.Number)
+	}
+	return r.Display()
+}
+
 // IssueProvider is the abstraction over remote issue-tracking
 // backends. The first two concrete implementations are the GitHub
 // MCP server (wire protocol: MCP streamable HTTP) and Linear's

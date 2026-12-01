@@ -29,8 +29,9 @@ func testAppWithTwoTabs(t *testing.T) app {
 	}
 }
 
-// openPromptTabMsg opens a new active tab in the requested cwd and sends
-// the prompt there as its first turn, leaving the originating tab alone.
+// openPromptTabMsg opens a new tab in the requested cwd, bound to the
+// issue, and sends the prompt there as its first turn in the background:
+// the originating tab stays on screen and untouched.
 func TestApp_OpenPromptTabSendsTheFirstTurn(t *testing.T) {
 	isolateHome(t)
 	t.Chdir(t.TempDir())
@@ -41,16 +42,20 @@ func TestApp_OpenPromptTabSendsTheFirstTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	issue := &triageIssue{ref: issueRef{Provider: "linear", Project: "ENG", Number: 42, Separator: "-"}, title: "Crash"}
 
-	newA, _ := a.Update(openPromptTabMsg{cwd: dir, prompt: "triage ENG-42"})
+	newA, _ := a.Update(openPromptTabMsg{cwd: dir, prompt: "triage ENG-42", originTabID: 2, issue: issue})
 	a2 := newA.(app)
 
-	if len(a2.tabs) != 3 || a2.active != 2 || a2.tabs[2].id != 3 {
-		t.Fatalf("tabs=%d active=%d: want a third tab, id 3, made active", len(a2.tabs), a2.active)
+	if len(a2.tabs) != 3 || a2.active != 1 || a2.tabs[2].id != 3 {
+		t.Fatalf("tabs=%d active=%d: want a third tab, id 3, with the origin still active", len(a2.tabs), a2.active)
 	}
 	tab := a2.tabs[2]
 	if got, _ := filepath.EvalSymlinks(tab.cwd); got != dir {
 		t.Errorf("new tab cwd=%q want %q", tab.cwd, dir)
+	}
+	if tab.triageIssue != issue {
+		t.Errorf("new tab triageIssue=%+v, want the requested issue", tab.triageIssue)
 	}
 	if n := len(tab.transcript); n == 0 || tab.transcript[n-1].kind != trUser || tab.transcript[n-1].text != "triage ENG-42" {
 		t.Errorf("new tab transcript=%+v: want the prompt sent as its user turn", tab.transcript)
@@ -58,10 +63,50 @@ func TestApp_OpenPromptTabSendsTheFirstTurn(t *testing.T) {
 	if len(a2.tabs[1].transcript) != originItems {
 		t.Errorf("the originating tab's transcript changed: %+v", a2.tabs[1].transcript)
 	}
+	if a2.tabs[1].triageIssue != nil {
+		t.Error("the originating tab must stay unbound")
+	}
 }
 
-// A draft openPromptTabMsg opens the same new active tab but leaves the
-// prompt in its composer, unsent, with typing continuing after it.
+// A second request for an issue that already has a triage tab focuses that
+// tab and opens nothing; once /new unbinds the tab, the issue gets a new one.
+func TestApp_OpenPromptTabFocusesTheIssuesTriageTab(t *testing.T) {
+	isolateHome(t)
+	t.Chdir(t.TempDir())
+	withRegisteredProviders(t, newFakeProvider())
+	a := testAppWithTwoTabs(t)
+	dir := t.TempDir()
+	ref := issueRef{Provider: "github", Project: "o/r", Number: 7}
+	req := openPromptTabMsg{cwd: dir, prompt: "triage #7", originTabID: 2, issue: &triageIssue{ref: ref, title: "Bug"}}
+
+	next, _ := a.Update(req)
+	a = next.(app)
+	sent := len(a.tabs[2].transcript)
+
+	req.issue = &triageIssue{ref: ref, title: "Bug"}
+	next, _ = a.Update(req)
+	a = next.(app)
+	if len(a.tabs) != 3 || a.active != 2 {
+		t.Fatalf("tabs=%d active=%d: want the existing triage tab focused, no new tab", len(a.tabs), a.active)
+	}
+	if len(a.tabs[2].transcript) != sent {
+		t.Errorf("focusing the triage tab must not resend the prompt: %+v", a.tabs[2].transcript)
+	}
+
+	cleared, _ := a.tabs[2].handleCommand("/new")
+	*a.tabs[2] = cleared.(model)
+	if a.tabs[2].triageIssue != nil {
+		t.Fatal("/new must unbind the triage tab")
+	}
+	next, _ = a.Update(req)
+	if a = next.(app); len(a.tabs) != 4 || a.tabs[3].triageIssue == nil {
+		t.Errorf("tabs=%d: an unbound issue must get a new triage tab", len(a.tabs))
+	}
+}
+
+// A draft openPromptTabMsg opens the same new tab but leaves the prompt in
+// its composer, unsent, with typing continuing after it, and the new tab
+// takes the screen.
 func TestApp_OpenPromptTabDraftFillsTheComposer(t *testing.T) {
 	isolateHome(t)
 	t.Chdir(t.TempDir())
@@ -72,7 +117,7 @@ func TestApp_OpenPromptTabDraftFillsTheComposer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	newA, _ := a.Update(openPromptTabMsg{cwd: dir, prompt: "triage ENG-42\n\n", draft: true})
+	newA, _ := a.Update(openPromptTabMsg{cwd: dir, prompt: "triage ENG-42\n\n", draft: true, originTabID: 2})
 	a2 := newA.(app)
 
 	if len(a2.tabs) != 3 || a2.active != 2 || a2.tabs[2].id != 3 {

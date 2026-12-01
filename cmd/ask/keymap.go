@@ -52,6 +52,9 @@ const (
 	// vertically in the sidebar.
 	ActionTabPrevAlt Action = "tab.prevAlt"
 	ActionTabNextAlt Action = "tab.nextAlt"
+	// ActionTabNextAttention (default Ctrl+Q) focuses the tab that has
+	// waited longest for the user (attention.go).
+	ActionTabNextAttention Action = "tab.nextAttention"
 	// ActionSidebarFocus (default Tab) swaps keyboard focus between
 	// the typing area and the sidebar tab list. Only intercepted when
 	// the active tab has no local use for the key (path/slash
@@ -256,16 +259,18 @@ var defaultKeyBindings = map[Action]KeyBinding{
 	ActionTaskListToggle:  {Mod: tea.ModCtrl, Code: 'x'},
 	// Reload ships unbound: Ctrl+R belongs to the PRs screen. Users
 	// who want a reload key bind one in /config → Keybindings.
-	ActionReload:       {},
-	ActionTabNew:       {Mod: tea.ModCtrl, Code: 't'},
-	ActionTabClose:     {Mod: tea.ModCtrl, Code: 'd'},
-	ActionTabPrev:      {Mod: tea.ModCtrl, Code: tea.KeyLeft},
-	ActionTabNext:      {Mod: tea.ModCtrl, Code: tea.KeyRight},
-	ActionTabPrevAlt:   {Mod: tea.ModCtrl, Code: tea.KeyUp},
-	ActionTabNextAlt:   {Mod: tea.ModCtrl, Code: tea.KeyDown},
-	ActionSidebarFocus: {Code: tea.KeyTab},
-	ActionAppSuspend:   {Mod: tea.ModCtrl, Code: 'z'},
-	ActionWorktreeLink: {Mod: tea.ModCtrl, Code: 'l'},
+	ActionReload:     {},
+	ActionTabNew:     {Mod: tea.ModCtrl, Code: 't'},
+	ActionTabClose:   {Mod: tea.ModCtrl, Code: 'd'},
+	ActionTabPrev:    {Mod: tea.ModCtrl, Code: tea.KeyLeft},
+	ActionTabNext:    {Mod: tea.ModCtrl, Code: tea.KeyRight},
+	ActionTabPrevAlt: {Mod: tea.ModCtrl, Code: tea.KeyUp},
+	ActionTabNextAlt: {Mod: tea.ModCtrl, Code: tea.KeyDown},
+	// Ctrl+N / Ctrl+P are list navigation in every picker.
+	ActionTabNextAttention: {Mod: tea.ModCtrl, Code: 'q'},
+	ActionSidebarFocus:     {Code: tea.KeyTab},
+	ActionAppSuspend:       {Mod: tea.ModCtrl, Code: 'z'},
+	ActionWorktreeLink:     {Mod: tea.ModCtrl, Code: 'l'},
 }
 
 func init() {
@@ -376,6 +381,7 @@ var actionGroups = []actionMetaGroup{
 		{ActionTabNext, "Next tab"},
 		{ActionTabPrevAlt, "Previous tab (alt)"},
 		{ActionTabNextAlt, "Next tab (alt)"},
+		{ActionTabNextAttention, "Next tab requiring user action"},
 		{ActionSidebarFocus, "Focus sidebar"},
 	}},
 	{Heading: "Pickers & dispatch", Items: []actionMetaItem{

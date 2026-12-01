@@ -58,15 +58,23 @@ their `issuesState` (`m.issues` / `m.prs`, seeded by
   swaps raw/AI mode without rewriting the text), `f` runs a workflow
   on the focused issue (`dispatchIssueWorkflow`: focuses the live tab
   when one already runs for that `issueRef.Key()`), `t` on the issues
-  screen only (`triageIssueInNewTab`) emits `openPromptTabMsg`: the
-  app opens a tab in this tab's cwd (`openPromptTab`, as Ctrl+T would)
-  and sends `issueTriagePrompt(ref)` as its first turn through
-  `submitPromptMsg` (the composer's Enter path); Shift+T (`Code 't'`,
-  `Mod == ModShift` — the decoder never delivers `Code 'T'`) sets
-  `openPromptTabMsg.draft`, and the app sends the prompt plus a blank
-  line as `draftPromptMsg` instead, which fills the new tab's composer
-  unsent for the user's notes; `issueTrackerName`
+  screen only (`triageIssueInNewTab`) emits `openPromptTabMsg` with
+  `originTabID` and the `triageIssue` (ref + title): the app
+  (`openPromptTab`) focuses the tab already bound to that
+  `issueRef.Key()` (`triageTabFor`) if any; otherwise it opens a tab in
+  this tab's cwd as Ctrl+T would, binds it (`model.triageIssue`), sends
+  `issueTriagePrompt(ref)` as its first turn through `submitPromptMsg`
+  (the composer's Enter path), and refocuses the origin so the board
+  stays on screen. Shift+T (`Code 't'`, `Mod == ModShift` — the decoder
+  never delivers `Code 'T'`) sets `openPromptTabMsg.draft`, and the app
+  sends the prompt plus a blank line as `draftPromptMsg` instead, which
+  fills the new tab's composer unsent for the user's notes, and leaves
+  the new tab on screen; `issueTrackerName`
   maps provider ids to the tracker's name and new backends extend it.
+  `/new` and `/clear` unbind a triage tab. The card and the detail
+  header draw the triage tab's `attentionGlyph` (`›` for nothing to
+  flag) after any workflow glyph, from `issuesState.triageMarks`, which
+  `app.trackAttention` keeps current on the active tab (attention.go).
   `m` on the PRs
   screen starts `startPRMergeFlow` (`IssueMerger.Mergeable` pre-flight
   → confirm → `Merge`), `ActionReload` (unbound by default; Ctrl+R is

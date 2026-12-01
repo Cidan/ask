@@ -33,6 +33,22 @@ func TestIssueProviderByID_KnownProvidersResolve(t *testing.T) {
 	}
 }
 
+func TestIssueRef_ShortDropsOnlyAnImpliedProject(t *testing.T) {
+	cases := []struct {
+		ref  issueRef
+		want string
+	}{
+		{issueRef{Provider: "github", Project: "Cidan/BetterBags", Number: 1267}, "#1267"},
+		{issueRef{Provider: "github", Project: "Cidan/BetterBags", Number: 9, Separator: "#"}, "#9"},
+		{issueRef{Provider: "linear", Project: "ENG", Number: 42, Separator: "-"}, "ENG-42"},
+	}
+	for _, c := range cases {
+		if got := c.ref.Short(); got != c.want {
+			t.Errorf("Short(%+v) = %q, want %q", c.ref, got, c.want)
+		}
+	}
+}
+
 func TestIssueRef_DisplayHonorsSeparator(t *testing.T) {
 	// Default: empty separator falls back to "#" so existing
 	// github callers keep their "owner/repo#42" form.

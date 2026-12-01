@@ -126,17 +126,30 @@ func itoaInt(n int) string {
 	return itoa(n)
 }
 
+// triageGlyphForIssue is the styled state glyph of the issue's triage
+// tab, "" when no tab is bound to it.
+func triageGlyphForIssue(s *issuesState, prefix string, hasPrefix bool, n int) string {
+	if !hasPrefix {
+		return ""
+	}
+	g, ok := s.triageMarks[prefix+itoaInt(n)]
+	if !ok {
+		return ""
+	}
+	return attentionGlyphStyle(g).Render(g)
+}
+
 // formatIssueCard renders one card row: optional workflow status
-// glyph, "#<number>", title, truncated to width. Pulled out of the
-// kanban render so the same shape can serve future per-issue
-// surfaces (per-assignee swimlanes, milestone grids).
+// glyph, optional triage tab glyph, "#<number>", title, truncated to
+// width. Pulled out of the kanban render so the same shape can serve
+// future per-issue surfaces (per-assignee swimlanes, milestone grids).
 func formatIssueCard(it issue, keyPrefix string, hasKeyPrefix bool, s *issuesState, width int) string {
-	glyph := workflowStatusForIssue(s, keyPrefix, hasKeyPrefix, it.number)
-	var card string
-	if glyph != "" {
-		card = fmt.Sprintf("%s #%d  %s", glyph, it.number, it.title)
-	} else {
-		card = fmt.Sprintf("#%d  %s", it.number, it.title)
+	card := fmt.Sprintf("#%d  %s", it.number, it.title)
+	if triage := triageGlyphForIssue(s, keyPrefix, hasKeyPrefix, it.number); triage != "" {
+		card = triage + " " + card
+	}
+	if glyph := workflowStatusForIssue(s, keyPrefix, hasKeyPrefix, it.number); glyph != "" {
+		card = glyph + " " + card
 	}
 	return xansi.Truncate(card, width, "…")
 }

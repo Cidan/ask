@@ -665,6 +665,12 @@ func TestIssues_TriageKeyRequestsPromptTab(t *testing.T) {
 				t.Errorf("%s detail=%v: request = %+v, want cwd /work/proj, draft %v, prompt %q",
 					key.Text, openDetail, req, draft, want)
 			}
+			if req.originTabID != m.id {
+				t.Errorf("%s detail=%v: originTabID=%d, want this tab %d", key.Text, openDetail, req.originTabID, m.id)
+			}
+			if req.issue == nil || req.issue.ref.Number != it.number || req.issue.ref.Provider != "fake" || req.issue.title != it.title {
+				t.Errorf("%s detail=%v: issue=%+v, want #%d %q bound", key.Text, openDetail, req.issue, it.number, it.title)
+			}
 		}
 	}
 }

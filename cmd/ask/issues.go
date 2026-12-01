@@ -288,6 +288,12 @@ type issuesState struct {
 	// extra filter on top.
 	currentQuery IssueQuery
 
+	// triageMarks maps the issue key of every triage tab to its
+	// attentionGlyph (triageIdleGlyph when it has nothing to flag), drawn
+	// on the issue's card. app.trackAttention keeps it current on the
+	// active tab.
+	triageMarks map[string]string
+
 	// projectCfg + cwd + tabID are the dispatch context the views
 	// need to fire follow-up loads (next-page on scroll, refresh
 	// on search-box submit). Stashed on the state at screen-entry
@@ -1314,10 +1320,13 @@ func (m model) dispatchIssueWorkflow(screen screenID) (model, tea.Cmd, bool) {
 	return m, nil, true
 }
 
-// triageIssueInNewTab opens a new ask tab in this tab's cwd whose first
-// turn asks the agent to triage the issue in focus; with draft (`T`) the
-// prompt waits in the new tab's composer, followed by a blank line for
-// the user's notes. The screen handler always treats `t`/`T` as consumed.
+// triageIssueInNewTab opens a new ask tab in this tab's cwd, bound to the
+// issue in focus, whose first turn asks the agent to triage it while this
+// tab stays on the board; with draft (`T`) the prompt waits in the new
+// tab's composer, followed by a blank line for the user's notes, and the
+// new tab takes the screen. The app focuses the issue's existing triage
+// tab instead when there is one. The screen handler always treats `t`/`T`
+// as consumed.
 func (m model) triageIssueInNewTab(draft bool) (model, tea.Cmd, bool) {
 	s := m.issueStateForScreen(screenIssues)
 	if s == nil {
@@ -1334,7 +1343,13 @@ func (m model) triageIssueInNewTab(draft bool) (model, tea.Cmd, bool) {
 	if err != nil {
 		return m, m.toast.show("could not resolve issue ref: " + err.Error()), true
 	}
-	req := openPromptTabMsg{cwd: m.cwd, prompt: issueTriagePrompt(ref), draft: draft}
+	req := openPromptTabMsg{
+		cwd:         m.cwd,
+		prompt:      issueTriagePrompt(ref),
+		draft:       draft,
+		originTabID: m.id,
+		issue:       &triageIssue{ref: ref, title: it.title},
+	}
 	if draft {
 		req.prompt += "\n\n"
 	}
@@ -1712,6 +1727,9 @@ func (v *issueDetailView) header(s *issuesState) string {
 	prefix, hasPrefix := workflowKeyPrefix(s)
 	glyph := workflowStatusForIssue(s, prefix, hasPrefix, v.issue.number)
 	header := promptStyle.Render(fmt.Sprintf("%s #%d", s.detailLabel(), v.issue.number))
+	if triage := triageGlyphForIssue(s, prefix, hasPrefix, v.issue.number); triage != "" {
+		header = triage + " " + header
+	}
 	if glyph != "" {
 		header = glyph + " " + header
 	}
