@@ -126,6 +126,13 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 			}
 		}()
 	}
+	// Registered last so it runs first: the saved tabs record the
+	// settled unread state.
+	defer func() {
+		if na, ok := next.(app); ok {
+			na.trackAttention()
+		}
+	}()
 	switch m := msg.(type) {
 	case closeTabMsg:
 		return a.closeTab(m.tabID)
@@ -172,6 +179,8 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 			return a.switchTab(a.active - 1)
 		case km.Matches(ActionTabNextAlt, m):
 			return a.switchTab(a.active + 1)
+		case km.Matches(ActionTabNextAttention, m):
+			return a.focusNextAttention()
 		}
 		if a.sidebarVisible() {
 			if nm, cmd, handled := a.handleSidebarKey(m); handled {
@@ -501,25 +510,51 @@ func (a app) openTab() (tea.Model, tea.Cmd) {
 	return a2, tea.Batch(resizeCmd, initCmd)
 }
 
-// openPromptTab opens a tab in req.cwd, as Ctrl+T would from there, and
-// sends req.prompt as its first turn, or with req.draft types it into
-// the composer unsent.
+// openPromptTab opens a tab in req.cwd, as Ctrl+T would from there, bound
+// to req.issue, and sends req.prompt as its first turn with the origin tab
+// back on screen, or with req.draft types it into the new tab's composer
+// unsent and leaves the new tab on screen. A tab already bound to
+// req.issue is focused instead.
 func (a app) openPromptTab(req openPromptTabMsg) (tea.Model, tea.Cmd) {
+	if req.issue != nil {
+		if idx := a.triageTabFor(req.issue.ref.Key()); idx >= 0 {
+			na, _ := a.focusTab(idx)
+			return na, nil
+		}
+	}
 	if req.cwd != "" {
 		_ = os.Chdir(req.cwd)
 	}
 	id := a.nextID
 	opened, openCmd := a.openTab()
 	na := opened.(app)
-	if na.indexOfTab(id) < 0 {
+	idx := na.indexOfTab(id)
+	if idx < 0 {
 		return na, openCmd
 	}
+	na.tabs[idx].triageIssue = req.issue
 	var first tea.Msg = submitPromptMsg{tabID: id, text: req.prompt}
 	if req.draft {
 		first = draftPromptMsg{tabID: id, text: req.prompt}
 	}
 	sent, sendCmd := na.dispatchByTabID(id, first)
-	return sent, tea.Batch(openCmd, sendCmd)
+	na = sent.(app)
+	if !req.draft {
+		if origin := na.indexOfTab(req.originTabID); origin >= 0 {
+			na, _ = na.focusTab(origin)
+		}
+	}
+	return na, tea.Batch(openCmd, sendCmd)
+}
+
+// triageTabFor is the index of the tab bound to the issue with key, or -1.
+func (a app) triageTabFor(key string) int {
+	for i, t := range a.tabs {
+		if t.triageIssue != nil && t.triageIssue.ref.Key() == key {
+			return i
+		}
+	}
+	return -1
 }
 
 // supplantWorkflow runs a workflow *inside* the originating tab

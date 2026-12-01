@@ -411,9 +411,15 @@ func (a app) sidebarCardLines(i, inner int) []string {
 	return append(lines, "")
 }
 
-// sidebarTitle is the card headline: the generated/seeded tab title
-// when one exists, the shortened cwd otherwise.
+// sidebarTitle is the card headline: the issue of a triage tab, else the
+// generated/seeded tab title when one exists, the shortened cwd otherwise.
 func (m *model) sidebarTitle() string {
+	if ti := m.triageIssue; ti != nil {
+		if ti.title != "" {
+			return ti.ref.Short() + " · " + ti.title
+		}
+		return ti.ref.Short()
+	}
 	if m.tabTitle != "" {
 		if m.tabTopic != "" {
 			return m.tabTitle + " · " + m.tabTopic
@@ -482,17 +488,43 @@ func (m *model) needsUserInput() bool {
 // and the style to draw it with. Empty when there is nothing to
 // flag.
 func (m *model) sidebarBadge() (string, lipgloss.Style) {
+	g := m.attentionGlyph()
+	return g, attentionGlyphStyle(g)
+}
+
+// attentionGlyph is the tab's state as one glyph: ⚠ blocked on the user,
+// ✗/✓ its workflow failed/done, ● busy, ✓ a turn ended the user has not
+// seen, "" for nothing to flag.
+func (m *model) attentionGlyph() string {
 	switch {
 	case m.needsUserInput():
-		return "⚠", lipgloss.NewStyle().Foreground(activeTheme.warn).Bold(true)
+		return "⚠"
 	case m.workflowRun != nil && m.workflowRun.failed:
-		return "✗", errStyle
+		return "✗"
 	case m.workflowRun != nil && m.workflowRun.done:
-		return "✓", lipgloss.NewStyle().Foreground(activeTheme.success)
+		return "✓"
 	case m.busy():
-		return "●", lipgloss.NewStyle().Foreground(activeTheme.accentAlt)
+		return "●"
+	case !m.unreadAt.IsZero():
+		return "✓"
 	}
-	return "", lipgloss.Style{}
+	return ""
+}
+
+// attentionGlyphStyle is the style an attentionGlyph is drawn with on the
+// sidebar card and the kanban card; any other glyph is dim.
+func attentionGlyphStyle(glyph string) lipgloss.Style {
+	switch glyph {
+	case "⚠":
+		return lipgloss.NewStyle().Foreground(activeTheme.warn).Bold(true)
+	case "✗":
+		return errStyle
+	case "✓":
+		return lipgloss.NewStyle().Foreground(activeTheme.success)
+	case "●":
+		return lipgloss.NewStyle().Foreground(activeTheme.accentAlt)
+	}
+	return dimStyle
 }
 
 // sidebarActivity is the card's live third row: what the tab's agent
@@ -530,6 +562,9 @@ func (m *model) sidebarActivity() (string, lipgloss.Style) {
 			return m.status, dimStyle
 		}
 		return "working…", dimStyle
+	}
+	if !m.unreadAt.IsZero() {
+		return "✓ unviewed output", successStyle
 	}
 	switch n := len(m.runningSubagents()); {
 	case n == 1:

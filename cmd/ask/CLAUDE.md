@@ -159,12 +159,14 @@ lockstep (`.claude/rules/issues.md`).
 ## App layer and tabs
 
 - sidebar.go is the only tab presentation (`tabBarHeight` is 0): width
-  terminal/5 clamped to [30,48]; cards of 5 fixed rows — title (`tabTitle` plus
+  terminal/5 clamped to [30,48]; cards of 5 fixed rows — title (a triage
+  tab's `issueRef.Short() · <issue title>`, else `tabTitle` plus
   ` · tabTopic` when the memory topic is known, else short cwd) with `▸`
-  on the active card and a badge (`⚠` needs input,
-  `✗`/`✓` workflow failed/done, `●` busy), provider/model, context %
-  and session spend (`sidebarCost`), activity (workflow step,
-  in_progress todo, stream status, running sub-agents, idle) — plus one
+  on the active card and a badge (`attentionGlyph`: `⚠` needs input,
+  `✗`/`✓` workflow failed/done, `●` busy, `✓` unread), provider/model,
+  context % and session spend (`sidebarCost`), activity (workflow step,
+  in_progress todo, stream status, `✓ unviewed output`, running sub-agents,
+  idle) — plus one
   row per sub-agent (`sidebarSubagentRows`: all of them up to
   `sidebarMaxSubagentRows`, else the running ones and the latest to end,
   and a "more · open /jobs" row), drawn under the activity row before the
@@ -227,6 +229,17 @@ lockstep (`.claude/rules/issues.md`).
   focus), focus drops and every key goes to the modal.
   `ActionTabPrevAlt`/`NextAlt` switch from anywhere; clicking a card
   switches; wheel over the column is absorbed.
+- **Attention** (attention.go). `turnCompleteMsg` stamps
+  `model.unreadAt`; a deferred step in `app.Update`, registered after
+  the saved-tabs one so it runs first, calls `trackAttention` after
+  every message: the active tab's `unreadAt` is cleared, every tab's
+  `inputWaitSince` follows `needsUserInput` and `inputWaitSeen` records
+  that the wait was on screen, and the active tab's `issues.triageMarks`
+  is replaced (frame cache dropped) when the triage tabs' glyphs change.
+  `ActionTabNextAttention` (default Ctrl+Q; Ctrl+N/P are picker list
+  nav) runs `focusNextAttention`: never the active tab, ordered by
+  `attentionRank` (unseen wait, unread, seen wait) then the older stamp,
+  sidebar order on a tie; an empty queue toasts.
 - No focus theft: `dispatchByTabID` parks ask/approval/sudo/plan
   requests on the target tab; a dead tab gets a cancelled/denied reply.
 - The sudo prompt owns the keyboard until answered. Approval, ask,
@@ -245,8 +258,10 @@ lockstep (`.claude/rules/issues.md`).
   (`resumableSessionID`) and the saved-tab count inline (`quitting`,
   `armQuitBanner`); Ctrl+Z suspends the same way (`suspending`).
 - **Saved tabs** (tab_state.go): `~/.config/ask/tabs.json` is the open
-  tabs (cwd, provider, model, effort, `resumableSessionID`; a supplanted
-  tab saves its snapshot's chat) plus the active index. A bare `ask`
+  tabs (cwd, provider, model, effort, `resumableSessionID`, `unread`, and
+  a triage tab's `issue` — `omitzero`, so `savedTab` stays comparable; a
+  supplanted tab saves its snapshot's chat) plus the active index. Only a
+  tab whose session survives restores its issue and unread. A bare `ask`
   claims it with a non-blocking flock on `tabs.json.lock` held for the
   process's life (`startSavedTabs` → `tabStore`); a second live ask, and
   every `ask resume`, has `tabStore == nil` and neither restores nor
@@ -616,7 +631,7 @@ lockstep (`.claude/rules/issues.md`).
 ## File map
 
 - App, tabs, layout: main.go, tabs.go, tab_state.go, types.go, update.go, view.go,
-  transcript.go, chatview.go, screens.go, sidebar.go, keymap.go,
+  transcript.go, chatview.go, screens.go, sidebar.go, attention.go, keymap.go,
   themes.go, toast.go, selection.go, chat_textmap.go, list_nav.go,
   util.go, debug.go, aliases.go, herdr.go.
 - Chat and input: commands.go, paths.go, slashdescs.go, shell.go,

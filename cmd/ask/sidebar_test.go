@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/Cidan/ask/pkg/providers"
@@ -300,6 +301,39 @@ func TestSidebarTitleAndMeta(t *testing.T) {
 	m.providerModel = "m-one"
 	if got := m.sidebarMeta(); got != "fake/m-one" {
 		t.Errorf("meta = %q", got)
+	}
+
+	// A triage tab names its issue over any generated title.
+	m.tabTopic = "auth"
+	m.triageIssue = &triageIssue{ref: issueRef{Provider: "github", Project: "o/r", Number: 7}, title: "Login fails"}
+	if got := m.sidebarTitle(); got != "#7 · Login fails" {
+		t.Errorf("triage title = %q", got)
+	}
+	m.triageIssue = &triageIssue{ref: issueRef{Provider: "linear", Project: "ENG", Number: 42, Separator: "-"}}
+	if got := m.sidebarTitle(); got != "ENG-42" {
+		t.Errorf("untitled triage title = %q", got)
+	}
+}
+
+// A turn that ended unseen shows ✓ and a result-ready activity row once the
+// tab is idle; a busy or blocked tab still reports that instead.
+func TestSidebarUnreadResult(t *testing.T) {
+	m := newTestModel(t, newFakeProvider())
+	m.unreadAt = time.Now()
+	if got, _ := m.sidebarActivity(); got != "✓ unviewed output" {
+		t.Errorf("unread activity = %q", got)
+	}
+	if glyph, _ := m.sidebarBadge(); glyph != "✓" {
+		t.Errorf("unread badge = %q", glyph)
+	}
+	m.testBusy = true
+	if glyph, _ := m.sidebarBadge(); glyph != "●" {
+		t.Errorf("busy unread badge = %q", glyph)
+	}
+	m.testBusy = false
+	m.mode = modeApproval
+	if got, _ := m.sidebarActivity(); got != "⚠ waiting for your input" {
+		t.Errorf("blocked unread activity = %q", got)
 	}
 }
 

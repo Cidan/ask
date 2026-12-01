@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"syscall"
+	"time"
 )
 
 const savedTabsVersion = 1
@@ -22,11 +23,23 @@ type savedTabs struct {
 }
 
 type savedTab struct {
-	Cwd              string `json:"cwd"`
-	Provider         string `json:"provider"`
-	Model            string `json:"model,omitempty"`
-	Effort           string `json:"effort,omitempty"`
-	VirtualSessionID string `json:"virtualSessionID,omitempty"`
+	Cwd              string     `json:"cwd"`
+	Provider         string     `json:"provider"`
+	Model            string     `json:"model,omitempty"`
+	Effort           string     `json:"effort,omitempty"`
+	VirtualSessionID string     `json:"virtualSessionID,omitempty"`
+	Unread           bool       `json:"unread,omitempty"`
+	Issue            savedIssue `json:"issue,omitzero"`
+}
+
+// savedIssue is a triage tab's triageIssue; the zero value is a tab bound
+// to no issue.
+type savedIssue struct {
+	Provider  string `json:"provider"`
+	Project   string `json:"project"`
+	Number    int    `json:"number"`
+	Separator string `json:"separator,omitempty"`
+	Title     string `json:"title,omitempty"`
 }
 
 // restorable is false for a single tab without a session: quitting from
@@ -65,9 +78,19 @@ func (m *model) snapshotTab() savedTab {
 		Model:            modelID,
 		Effort:           effort,
 		VirtualSessionID: m.resumableSessionID(),
+		Unread:           !m.unreadAt.IsZero(),
 	}
 	if prov != nil {
 		st.Provider = prov.ID()
+	}
+	if ti := m.triageIssue; ti != nil {
+		st.Issue = savedIssue{
+			Provider:  ti.ref.Provider,
+			Project:   ti.ref.Project,
+			Number:    ti.ref.Number,
+			Separator: ti.ref.Separator,
+			Title:     ti.title,
+		}
 	}
 	return st
 }
@@ -236,6 +259,7 @@ func restoreSavedTabs(st savedTabs, cfg askConfig, warn io.Writer) ([]*model, in
 	}
 	tabs := make([]*model, 0, len(kept.Tabs))
 	active := 0
+	restoredAt := time.Now()
 	for i, e := range kept.Tabs {
 		if err := os.Chdir(e.Cwd); err != nil {
 			continue
@@ -250,6 +274,20 @@ func restoreSavedTabs(st savedTabs, cfg askConfig, warn io.Writer) ([]*model, in
 			t.providerModel, t.providerEffort = e.Model, e.Effort
 		}
 		t.virtualSessionID = e.VirtualSessionID
+		if e.Unread && e.VirtualSessionID != "" {
+			t.unreadAt = restoredAt
+		}
+		if e.Issue != (savedIssue{}) && e.VirtualSessionID != "" {
+			t.triageIssue = &triageIssue{
+				ref: issueRef{
+					Provider:  e.Issue.Provider,
+					Project:   e.Issue.Project,
+					Number:    e.Issue.Number,
+					Separator: e.Issue.Separator,
+				},
+				title: e.Issue.Title,
+			}
+		}
 		if i == kept.Active {
 			active = len(tabs)
 		}

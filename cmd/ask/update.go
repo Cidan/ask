@@ -682,6 +682,7 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		m.status = ""
 		m.todos = nil
 		m.taskListExpanded = false
+		m.unreadAt = time.Now()
 		m.dismissCancelTurnConfirmIfIdle()
 		var pendingWFCmd tea.Cmd
 		if m.pendingWorkflow != nil {
@@ -2375,6 +2376,7 @@ func (m model) handleCommand(line string) (tea.Model, tea.Cmd) {
 		m.pendingWorkflow = nil
 		m.tabTitle = ""
 		m.tabTopic = ""
+		m.triageIssue = nil
 		m.clearUsage()
 		(&m).clearSelection()
 		m.appendHistory(outputStyle.Render(promptStyle.Render("✓ new session")))

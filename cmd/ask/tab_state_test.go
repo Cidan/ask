@@ -105,6 +105,76 @@ func TestSnapshotTabs_SavesEachTabAndTheChatAWorkflowSupplanted(t *testing.T) {
 	}
 }
 
+// A triage tab saves its issue and an unseen result saves as unread; a tab
+// with neither writes no issue key at all.
+func TestSnapshotTabs_SavesTheTriageIssueAndUnreadResult(t *testing.T) {
+	a := testAppWithTwoTabs(t)
+	a.tabs[0].virtualSessionID = "vs-plain"
+	a.tabs[1].virtualSessionID = "vs-triage"
+	a.tabs[1].unreadAt = time.Now()
+	a.tabs[1].triageIssue = &triageIssue{
+		ref:   issueRef{Provider: "linear", Project: "ENG", Number: 42, Separator: "-"},
+		title: "Crash on save",
+	}
+
+	st := a.snapshotTabs()
+	if st.Tabs[0].Unread || st.Tabs[0].Issue != (savedIssue{}) {
+		t.Errorf("plain tab saved %+v: want no issue and nothing unread", st.Tabs[0])
+	}
+	want := savedIssue{Provider: "linear", Project: "ENG", Number: 42, Separator: "-", Title: "Crash on save"}
+	if !st.Tabs[1].Unread || st.Tabs[1].Issue != want {
+		t.Errorf("triage tab saved %+v: want unread and issue %+v", st.Tabs[1], want)
+	}
+	data, err := json.Marshal(st.Tabs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"issue"`) || strings.Contains(string(data), `"unread"`) {
+		t.Errorf("plain tab JSON %s: want no issue or unread key", data)
+	}
+}
+
+// A reopened triage tab is bound to its issue again and an unread result
+// stays unread; a tab whose session is gone reopens empty, unbound, and
+// read.
+func TestStartSavedTabs_RestoresTheTriageIssueAndUnreadResult(t *testing.T) {
+	isolateHome(t)
+	t.Chdir(t.TempDir())
+	t.Cleanup(func() {
+		if tabStore != nil {
+			tabStore.lock.Close()
+			tabStore = nil
+		}
+	})
+	withRegisteredProviders(t, newFakeProvider())
+	first, second := realDir(t), realDir(t)
+	store := &virtualSessionStore{Version: virtualSessionStoreVersion}
+	upsertVirtualSession(store, "vs-1", first, "fake", "native-1", first, "hi", time.Now().UTC())
+	if err := saveVirtualSessions(store); err != nil {
+		t.Fatal(err)
+	}
+	issue := savedIssue{Provider: "github", Project: "o/r", Number: 7, Title: "Bug"}
+	writeSavedTabsFile(t, savedTabs{Version: savedTabsVersion, Tabs: []savedTab{
+		{Cwd: first, Provider: "fake", VirtualSessionID: "vs-1", Unread: true, Issue: issue},
+		{Cwd: second, Provider: "fake", VirtualSessionID: "vs-missing", Unread: true, Issue: issue},
+	}})
+
+	tabs, _ := startSavedTabs(askConfig{Provider: "fake"}, &bytes.Buffer{})
+	if len(tabs) != 2 {
+		t.Fatalf("restored %d tabs, want 2", len(tabs))
+	}
+	got := tabs[0].triageIssue
+	if got == nil || got.ref != (issueRef{Provider: "github", Project: "o/r", Number: 7}) || got.title != "Bug" {
+		t.Errorf("restored triageIssue = %+v, want github o/r#7 \"Bug\"", got)
+	}
+	if tabs[0].unreadAt.IsZero() {
+		t.Error("an unread result must stay unread across a restart")
+	}
+	if tabs[1].triageIssue != nil || !tabs[1].unreadAt.IsZero() {
+		t.Errorf("sessionless tab triage=%+v unread=%v: want unbound and read", tabs[1].triageIssue, tabs[1].unreadAt)
+	}
+}
+
 func TestSavedTabsRestorable(t *testing.T) {
 	cases := []struct {
 		name string
