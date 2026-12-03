@@ -422,7 +422,7 @@ func (m model) renderMarkdown(raw string, width int) []string {
 	if err != nil {
 		return strings.Split(raw, "\n")
 	}
-	return strings.Split(strings.TrimRight(rendered, "\n"), "\n")
+	return strings.Split(strings.TrimRight(linkURLs(rendered, raw), "\n"), "\n")
 }
 
 func wrapText(text string, width int) string {

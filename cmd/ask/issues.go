@@ -1662,6 +1662,7 @@ func (v *issueDetailView) renderBody(width int) string {
 	if err != nil {
 		body = desc
 	}
+	body = linkURLs(body, desc)
 
 	var b strings.Builder
 	b.WriteString(strings.TrimRight(body, "\n"))
@@ -1696,6 +1697,7 @@ func (v *issueDetailView) renderBody(width int) string {
 		if err != nil {
 			body = c.body
 		}
+		body = linkURLs(body, c.body)
 		b.WriteString(strings.TrimRight(body, "\n"))
 		b.WriteString("\n")
 	}

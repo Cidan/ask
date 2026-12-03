@@ -253,7 +253,7 @@ func (m *model) ensureEntryWrapped(idx, width int) {
 	if e.kind == histToolCall && e.toolInflight {
 		e.rendered = nestToolBlock(renderToolCallBlockStyled(e.toolName, e.toolInput, m.toolOutputMode,
 			inflightToolGlyphStyle(float64(time.Now().UnixNano())/1e9), diffPathStyle), e.toolNested)
-		e.wrapped = wrapStyledLines(e.rendered, width)
+		e.wrapped = wrapStyledLines(linkURLs(e.rendered, e.text), width)
 		e.wrappedFor = width
 		e.textMap = nil
 		return
@@ -307,7 +307,7 @@ func (m *model) ensureEntryWrapped(idx, width int) {
 			e.rendered = e.text
 		}
 	}
-	e.wrapped = wrapStyledLines(e.rendered, width)
+	e.wrapped = wrapStyledLines(linkURLs(e.rendered, e.text), width)
 	e.wrappedFor = width
 	e.textMap = nil
 }

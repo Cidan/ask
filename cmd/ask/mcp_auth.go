@@ -134,7 +134,7 @@ func (m model) viewMCPAuth() string {
 		server,
 		"",
 		askHelpStyle.Render("Open this URL in a browser (press c to copy — works over SSH):"),
-		wrap.Render(m.mcpAuthURL),
+		linkURLs(wrap.Render(m.mcpAuthURL), m.mcpAuthURL),
 		"",
 		askHelpStyle.Render("Then paste the redirected callback URL back here and press enter:"),
 	}

@@ -74,7 +74,7 @@ func (s *watchersScreenState) markdown(text string, width int) []string {
 	}
 	var lines []string
 	if out, err := s.mdRenderer.Render(text); err == nil {
-		lines = strings.Split(strings.Trim(out, "\n"), "\n")
+		lines = strings.Split(strings.Trim(linkURLs(out, text), "\n"), "\n")
 	} else {
 		lines = strings.Split(xansi.Hardwrap(text, width, true), "\n")
 	}

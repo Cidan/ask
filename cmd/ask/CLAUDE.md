@@ -52,6 +52,14 @@ tool surface → `.claude/rules/tools.md`, workflow graph →
   change re-renders glamour for response/user entries, re-renders
   `histDiff` entries (their solid backgrounds must span the current
   width), and re-wraps prerendered ones. Never render in per-frame paths.
+- **A wrapped URL is one hyperlink.** Terminals detect URLs a row at a
+  time, so `ensureEntryWrapped` passes every entry through `linkURLs`
+  (hyperlinks.go) before `wrapStyledLines`: each http(s) URL in the
+  entry's source gets an OSC 8 hyperlink to the whole URL on every row
+  it was wrapped onto, matched across line breaks whose gap holds only
+  non-URL characters (padding, indent, borders). Runs glamour already
+  linked are left alone. Every other surface that wraps text which may
+  carry a URL (glamour sites, the MCP auth modal) calls it on its output.
 - The source of truth is `m.transcript []transcriptItem` (transcript.go):
   one typed, mode-independent item per user message, assistant block,
   tool call/result, diff, workflow summary, or prerendered banner.
@@ -632,7 +640,7 @@ lockstep (`.claude/rules/issues.md`).
 
 - App, tabs, layout: main.go, tabs.go, tab_state.go, types.go, update.go, view.go,
   transcript.go, chatview.go, screens.go, sidebar.go, attention.go, keymap.go,
-  themes.go, toast.go, selection.go, chat_textmap.go, list_nav.go,
+  themes.go, toast.go, selection.go, chat_textmap.go, hyperlinks.go, list_nav.go,
   util.go, debug.go, aliases.go, herdr.go.
 - Chat and input: commands.go, paths.go, slashdescs.go, shell.go,
   clipboard.go, kitty.go, kitty_diacritics.go, chat_images.go,
