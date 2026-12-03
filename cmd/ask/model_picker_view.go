@@ -343,7 +343,7 @@ func renderModelDescription(md string, w int) string {
 	style.Document.Margin = &zero
 	if r, err := glamour.NewTermRenderer(glamour.WithStyles(style), glamour.WithWordWrap(w)); err == nil {
 		if out, err := r.Render(md); err == nil {
-			return strings.Trim(out, "\n")
+			return strings.Trim(linkURLs(out, md), "\n")
 		}
 	}
 	return strings.Join(wordWrap(md, w), "\n")
