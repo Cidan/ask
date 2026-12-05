@@ -68,6 +68,7 @@ func parseToolOutputMode(s string) toolOutputMode {
 // something happened without dumping arbitrary input maps. New
 // built-ins should be added here with their highest-signal field(s).
 var shortToolFields = map[string][]string{
+	"agent_models": {"provider", "query"},
 	"bash":         {"command"},
 	"edit":         {"file_path"},
 	"end_turn":     {"summary"},
@@ -80,7 +81,7 @@ var shortToolFields = map[string][]string{
 	"ls":           {"path"},
 	"read":         {"file_path", "files", "grep"},
 	"search_tools": {"query"},
-	"task":         {"agent", "prompt"},
+	"task":         {"agent", "provider", "model", "prompt"},
 	"web_search":   {"query"},
 	"write":        {"file_path"},
 }

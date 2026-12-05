@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,11 +247,11 @@ func TestSubagents_ForegroundTaskAndFollowUp(t *testing.T) {
 		return textResp("noted")
 	})
 	parent := h.start(ProviderSessionArgs{Cwd: t.TempDir(), NewSessionID: newUUIDv4()})
-	for _, name := range []string{"task", "agent_send", "agent_status", "agent_stop"} {
+	for _, name := range []string{"task", "agent_models", "agent_send", "agent_status", "agent_stop"} {
 		lookupTool(t, parent, name)
 	}
 
-	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "investigate auth", Label: "Auth Review", Description: "auth search"})
+	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "investigate auth", Label: "Auth Review", Description: "auth search"})
 	if resp.IsError || !strings.Contains(toolText(resp), "findings at file.go:42 for: investigate auth") {
 		t.Fatalf("the call returns the report: %+v", resp)
 	}
@@ -275,7 +279,7 @@ func TestSubagents_ForegroundTaskAndFollowUp(t *testing.T) {
 		t.Errorf("the sub-agent is told its label:\n%s", reqSystem(subReq))
 	}
 	subTools := reqTools(subReq)
-	if hasTool(subTools, "task") || hasTool(subTools, "agent_stop") || !hasTool(subTools, "agent_send") || !hasTool(subTools, "agent_status") || !hasTool(subTools, "read") {
+	if hasTool(subTools, "task") || hasTool(subTools, "agent_models") || hasTool(subTools, "agent_stop") || !hasTool(subTools, "agent_send") || !hasTool(subTools, "agent_status") || !hasTool(subTools, "read") {
 		t.Errorf("a sub-agent reaches its peers but starts no sub-agents: %v", subTools)
 	}
 
@@ -372,7 +376,7 @@ func TestSubagents_BackgroundStatusStopAndMessages(t *testing.T) {
 	})
 	parent := h.start(ProviderSessionArgs{Cwd: t.TempDir(), NewSessionID: newUUIDv4()})
 
-	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "scan the db layer", Label: "db", RunInBackground: true, Description: "db scan"})
+	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "scan the db layer", Label: "db", RunInBackground: true, Description: "db scan"})
 	if resp.IsError || !strings.Contains(toolText(resp), "started sub-agent db in the background") {
 		t.Fatalf("a background task returns its label: %+v", resp)
 	}
@@ -399,7 +403,7 @@ func TestSubagents_BackgroundStatusStopAndMessages(t *testing.T) {
 		t.Error("a report agent_status returned is delivered")
 	}
 
-	runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "never ends", Label: "slow", RunInBackground: true, Description: "slow"})
+	runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "never ends", Label: "slow", RunInBackground: true, Description: "slow"})
 	slow := parent.subagents.get("slow")
 	waitFor(t, func() bool { return slow.info().calls == 0 && slow.info().running() })
 	stopped := runTool(t, lookupTool(t, parent, "agent_stop"), agentStopParams{Label: "slow"})
@@ -460,7 +464,7 @@ func TestSubagents_UserMessageNotifiesParent(t *testing.T) {
 		return textResp("ok")
 	})
 	parent := h.start(ProviderSessionArgs{Cwd: t.TempDir(), NewSessionID: newUUIDv4()})
-	runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "review the api", Label: "api", Description: "api review"})
+	runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "review the api", Label: "api", Description: "api review"})
 
 	if err := parent.subagents.userSend("api", "also look at rate limits", nil); err != nil {
 		t.Fatal(err)
@@ -507,7 +511,7 @@ func TestSubagents_ResumeRestoresSessions(t *testing.T) {
 		}
 		return false
 	})
-	runTool(t, lookupTool(t, first, "task"), agentTaskParams{Prompt: "map the store", Label: "store", Description: "store map"})
+	runTool(t, lookupTool(t, first, "task"), agentTaskParams{Provider: "vertex", Effort: "low", Prompt: "map the store", Label: "store", Description: "store map"})
 	stored := first.subagents.get("store").info()
 	recs := first.store.loadSubagentRecords(first.sessionID, cwd)
 	recs = append(recs, subagentRecord{Label: "ghost", Prompt: "x", Provider: "vertex", SessionID: "gone", State: subagentRunning})
@@ -516,7 +520,7 @@ func TestSubagents_ResumeRestoresSessions(t *testing.T) {
 	}
 	first.proc.kill()
 
-	resumed := h.start(ProviderSessionArgs{Cwd: cwd, SessionID: first.sessionID})
+	resumed := h.start(ProviderSessionArgs{Cwd: cwd, SessionID: first.sessionID, Effort: "high"})
 	if got := resumed.subagents.labels(); strings.Join(got, ",") != "store,ghost" {
 		t.Fatalf("restored labels = %v", got)
 	}
@@ -534,6 +538,12 @@ func TestSubagents_ResumeRestoresSessions(t *testing.T) {
 	waitFor(t, func() bool { return !store.info().running() && store.proc() != nil })
 	if info := store.info(); info.sessionID != stored.sessionID {
 		t.Errorf("the resumed sub-agent keeps its session: %s, want %s", info.sessionID, stored.sessionID)
+	}
+	store.mu.Lock()
+	resumedEffort := store.sess.args.Effort
+	store.mu.Unlock()
+	if stored.effort != "low" || resumedEffort != "low" {
+		t.Errorf("the resumed sub-agent keeps the effort it started at, not the parent's: stored %q, resumed %q", stored.effort, resumedEffort)
 	}
 	var last *adkmodel.LLMRequest
 	for _, r := range h.requests() {
@@ -562,13 +572,13 @@ func TestSubagents_NamedAgentRunsAsItself(t *testing.T) {
 	if resp := runTool(t, task, agentTaskParams{Prompt: "audit", Agent: "nonexistent"}); !resp.IsError || !strings.Contains(toolText(resp), "unknown agent nonexistent") {
 		t.Errorf("an unknown agent is refused: %+v", resp)
 	}
-	if resp := runTool(t, task, agentTaskParams{Prompt: "   "}); !resp.IsError || !strings.Contains(toolText(resp), "prompt is required") {
+	if resp := runTool(t, task, agentTaskParams{Provider: "vertex", Prompt: "   "}); !resp.IsError || !strings.Contains(toolText(resp), "prompt is required") {
 		t.Errorf("an empty prompt is refused: %+v", resp)
 	}
 	if resp := runTool(t, task, agentTaskParams{Prompt: "audit auth", Agent: "auditor", Description: "audit"}); resp.IsError {
 		t.Fatalf("named agent failed: %+v", resp)
 	}
-	if resp := runTool(t, task, agentTaskParams{Prompt: "investigate auth", Description: "research"}); resp.IsError {
+	if resp := runTool(t, task, agentTaskParams{Provider: "vertex", Prompt: "investigate auth", Description: "research"}); resp.IsError {
 		t.Fatalf("plain sub-agent failed: %+v", resp)
 	}
 	if a := parent.subagents.get("audit"); a == nil || a.info().agent != "auditor" {
@@ -627,7 +637,7 @@ func TestSubagents_ForegroundYieldsToUserInput(t *testing.T) {
 	close(steer.ch)
 	parent.env.Steering = steer
 
-	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "dig through the logs", Label: "logs", Description: "log dig"})
+	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "dig through the logs", Label: "logs", Description: "log dig"})
 	if resp.IsError || !strings.Contains(toolText(resp), "sub-agent logs is still running") {
 		t.Fatalf("the call returns with the sub-agent still running: %+v", resp)
 	}
@@ -698,7 +708,7 @@ func TestSubagents_ReportIsTheFinalMessage(t *testing.T) {
 		return a.state, a.report, a.lastOutput, a.calls
 	}
 
-	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "look around", Label: "final", Description: "final"})
+	resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "look around", Label: "final", Description: "final"})
 	if got := toolText(resp); resp.IsError || !strings.Contains(got, "FINAL ANSWER") || strings.Contains(got, "Let me look around") {
 		t.Fatalf("the report is the final message alone: %+v", resp)
 	}
@@ -718,7 +728,7 @@ func TestSubagents_ReportIsTheFinalMessage(t *testing.T) {
 		t.Errorf("the follow-up run made no tool calls, counted %d", calls)
 	}
 
-	runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "count the files", Label: "progress", RunInBackground: true, Description: "progress"})
+	runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "count the files", Label: "progress", RunInBackground: true, Description: "progress"})
 	select {
 	case <-blocked:
 	case <-time.After(5 * time.Second):
@@ -757,7 +767,7 @@ func TestSubagents_SpendRollsUpToParent(t *testing.T) {
 		return resp
 	})
 	parent := h.start(ProviderSessionArgs{Cwd: t.TempDir(), NewSessionID: newUUIDv4()})
-	if resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Prompt: "find it", Description: "search"}); resp.IsError {
+	if resp := runTool(t, lookupTool(t, parent, "task"), agentTaskParams{Provider: "vertex", Prompt: "find it", Description: "search"}); resp.IsError {
 		t.Fatalf("task failed: %+v", resp)
 	}
 	waitFor(t, func() bool {
@@ -896,4 +906,171 @@ func mustPath(t *testing.T, st *agentSessionStore, id, cwd string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// A task call names agent or provider, never both. A provider runs the
+// standard sub-agent on that provider's model — the configured one when the
+// call names none — at the call's effort, else the parent's; a named agent
+// runs on what its definition pins, the pinned provider's configured model
+// included. Every choice is checked against the configured providers, their
+// models, and their effort levels before a session starts.
+func TestSubagents_TaskChoosesProviderModelAndEffort(t *testing.T) {
+	h := newSubagentHarness(t, func(context.Context, *adkmodel.LLMRequest) *adkmodel.LLMResponse {
+		return textResp("done")
+	})
+	t.Setenv(providers.OpenRouterEnvAPIKey, "")
+	cfg := askConfig{}
+	pc := cfg.ProviderConfig(providers.OpenRouterProviderID)
+	pc.Model = "x-ai/grok-9"
+	cfg.SetProviderConfig(providers.OpenRouterProviderID, pc)
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	writeTestFile(t, cwd, filepath.Join(".claude", "agents", "router.md"), "---\nname: router\ndescription: runs on openrouter\nprovider: openrouter\n---\nRoute.")
+	writeTestFile(t, cwd, filepath.Join(".claude", "agents", "lost.md"), "---\nname: lost\ndescription: pins a provider ask lacks\nprovider: nowhere\n---\nLost.")
+	parent := h.start(ProviderSessionArgs{Cwd: cwd, NewSessionID: newUUIDv4(), Effort: "medium"})
+	task := lookupTool(t, parent, "task")
+
+	for _, c := range []struct {
+		name string
+		p    agentTaskParams
+		want string
+	}{
+		{"neither", agentTaskParams{Prompt: "x"}, "set agent (a definition from <available_agents>) or provider"},
+		{"model alone", agentTaskParams{Prompt: "x", Model: "gemini-2.5-pro"}, "set agent (a definition from <available_agents>) or provider"},
+		{"agent and provider", agentTaskParams{Prompt: "x", Agent: "router", Provider: "vertex"}, "set agent or provider, never both"},
+		{"agent and model", agentTaskParams{Prompt: "x", Agent: "router", Model: "openai/gpt-9"}, "set agent or provider, never both"},
+		{"unknown provider", agentTaskParams{Prompt: "x", Provider: "nowhere"}, `unknown provider "nowhere"`},
+		{"unconfigured provider", agentTaskParams{Prompt: "x", Provider: "openrouter"}, `provider "openrouter" is not configured`},
+		{"foreign model", agentTaskParams{Prompt: "x", Provider: "vertex", Model: "claude-opus-4"}, `model "claude-opus-4" does not run on provider "vertex"`},
+		{"unknown effort", agentTaskParams{Prompt: "x", Provider: "vertex", Effort: "max"}, `provider "vertex" takes no effort "max" — its levels: low, medium, high`},
+		{"agent pins an unknown provider", agentTaskParams{Prompt: "x", Agent: "lost"}, `agent lost: unknown provider "nowhere"`},
+	} {
+		if resp := runTool(t, task, c.p); !resp.IsError || !strings.Contains(toolText(resp), c.want) {
+			t.Errorf("%s: want an error containing %q, got %+v", c.name, c.want, resp)
+		}
+	}
+	if n := len(parent.subagents.list()); n != 0 {
+		t.Fatalf("a refused call starts no sub-agent; %d started", n)
+	}
+
+	t.Setenv(providers.OpenRouterEnvAPIKey, "test-key")
+	resp := runTool(t, task, agentTaskParams{Provider: "openrouter", Model: "openai/gpt-9", Effort: "HIGH", Prompt: "survey", Label: "gpt", Description: "survey"})
+	var res agentTaskResult
+	if err := json.Unmarshal([]byte(resp.Content), &res); err != nil || resp.IsError {
+		t.Fatalf("a configured provider runs: %+v %v", resp, err)
+	}
+	if res.Provider != "openrouter" || res.Model != "openai/gpt-9" || res.Effort != "high" {
+		t.Errorf("the result names where the sub-agent runs: %+v", res)
+	}
+	gpt := parent.subagents.get("gpt")
+	gpt.mu.Lock()
+	sess := gpt.sess
+	gpt.mu.Unlock()
+	if sess.provider.ID() != "openrouter" || sess.modelID != "openai/gpt-9" || sess.args.Effort != "high" {
+		t.Errorf("the session runs on the call's provider, model, and effort: %s %s %s", sess.provider.ID(), sess.modelID, sess.args.Effort)
+	}
+
+	runTool(t, task, agentTaskParams{Provider: "openrouter", Prompt: "survey again", Label: "configured", Description: "configured"})
+	if info := parent.subagents.get("configured").info(); info.model != "x-ai/grok-9" || info.effort != "medium" {
+		t.Errorf("no model runs the provider's configured one at the parent's effort: %+v", info)
+	}
+
+	runTool(t, task, agentTaskParams{Agent: "router", Effort: "low", Prompt: "route", Label: "routed", Description: "route"})
+	if info := parent.subagents.get("routed").info(); info.agent != "router" || info.provider != "openrouter" || info.model != "x-ai/grok-9" || info.effort != "low" {
+		t.Errorf("a named agent runs on its pinned provider's configured model at the call's effort: %+v", info)
+	}
+
+	recs := parent.store.loadSubagentRecords(parent.sessionID, cwd)
+	i := slices.IndexFunc(recs, func(r subagentRecord) bool { return r.Label == "gpt" })
+	if i < 0 || recs[i].Provider != "openrouter" || recs[i].Model != "openai/gpt-9" || recs[i].Effort != "high" {
+		t.Errorf("the sidecar keeps the sub-agent's provider, model, and effort: %+v", recs)
+	}
+}
+
+// agent_models lists the configured providers — the parent's always — with
+// the model a sub-agent gets when the call names none, the effort levels, and
+// the models: the catalog's cached listing, else a live one it caches, else
+// the static catalog with the listing's failure.
+func TestSubagents_AgentModelsListsConfiguredProviders(t *testing.T) {
+	h := newSubagentHarness(t, func(context.Context, *adkmodel.LLMRequest) *adkmodel.LLMResponse {
+		return textResp("ok")
+	})
+	resetModelCatalog()
+	t.Cleanup(resetModelCatalog)
+	t.Setenv(providers.OpenRouterEnvAPIKey, "test-key")
+	var routed []string
+	for i := range 60 {
+		routed = append(routed, fmt.Sprintf("lab/model-%02d", i))
+	}
+	routed = append(routed, "openai/gpt-9")
+	var listings atomic.Int32
+	prevOpenRouter, prevVertex := providers.ListOpenRouterModels, providers.ListVertexModels
+	providers.ListOpenRouterModels = func(context.Context, config.ProviderConfig) ([]string, error) {
+		listings.Add(1)
+		return routed, nil
+	}
+	providers.ListVertexModels = func(context.Context, config.ProviderConfig) ([]string, error) {
+		return nil, errors.New("listing denied")
+	}
+	t.Cleanup(func() { providers.ListOpenRouterModels, providers.ListVertexModels = prevOpenRouter, prevVertex })
+	parent := h.start(ProviderSessionArgs{Cwd: t.TempDir(), NewSessionID: newUUIDv4(), Effort: "medium"})
+	models := lookupTool(t, parent, "agent_models")
+	list := func(p agentModelsParams) (string, bool) {
+		t.Helper()
+		resp := runTool(t, models, p)
+		if resp.IsError {
+			return resp.Content, true
+		}
+		var res agentModelsResult
+		if err := json.Unmarshal([]byte(resp.Content), &res); err != nil {
+			t.Fatal(err)
+		}
+		return res.Listing, false
+	}
+
+	all, failed := list(agentModelsParams{Description: "list"})
+	if failed {
+		t.Fatalf("agent_models failed: %s", all)
+	}
+	for _, want := range []string{
+		"vertex (Vertex AI) — this session runs on it: model " + parent.modelID + ", effort medium",
+		"openrouter (OpenRouter)\n  model when omitted: " + providers.OpenRouterDefaultModel + "\n  effort levels: low, medium, high",
+		"lab/model-49 (and 11 more; pass query to narrow)",
+		"models: " + providers.VertexModelOptions[0],
+		"note: the live listing failed (listing denied)",
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("the listing lacks %q:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, "lab/model-50") {
+		t.Errorf("a long model list is cut:\n%s", all)
+	}
+	for _, id := range []string{providers.ClaudeCodeProviderID, providers.AntigravityProviderID} {
+		if strings.Contains(all, id+" (") {
+			t.Errorf("an unconfigured provider %s is not listed:\n%s", id, all)
+		}
+	}
+	if cached, ok := cachedModelOptions(providers.OpenRouterProviderID); !ok || !slices.Equal(cached, routed) {
+		t.Errorf("a live listing lands in the model catalog: %v", cached)
+	}
+	if _, ok := cachedModelOptions(providers.VertexProviderID); ok {
+		t.Error("a failed listing caches nothing")
+	}
+
+	gpt, _ := list(agentModelsParams{Provider: "openrouter", Query: "GPT", Description: "find gpt"})
+	if !strings.Contains(gpt, "models: openai/gpt-9") || strings.Contains(gpt, "lab/model") || strings.Contains(gpt, "vertex (") {
+		t.Errorf("provider and query narrow the listing:\n%s", gpt)
+	}
+	if listings.Load() != 1 {
+		t.Errorf("a cached listing is not fetched again: %d listings", listings.Load())
+	}
+	if none, _ := list(agentModelsParams{Provider: "openrouter", Query: "zzz", Description: "none"}); !strings.Contains(none, `models: none match "zzz"`) {
+		t.Errorf("a query that matches nothing says so:\n%s", none)
+	}
+	if text, failed := list(agentModelsParams{Provider: providers.AntigravityProviderID, Description: "agy"}); !failed || !strings.Contains(text, `provider "antigravity" is unknown or not configured`) {
+		t.Errorf("an unconfigured provider is refused: %s", text)
+	}
 }

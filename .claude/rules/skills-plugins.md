@@ -104,12 +104,14 @@ deletes the cached copy once no scope references it. Seams: `RunGit`,
   core + `search_tools`/`invoke_tool`, `web_search`, `workflow_*`; never
   `task` or the modal pair); unknown names are dropped, nothing valid
   falls back to the full set.
-- `task` (`cmd/ask/agent_tools_task.go`) runs a def through a nested
-  `engine.Run` on the parent's provider/model; `provider:` repins (model
-  resets to that provider's configured/default unless `model:` is set);
-  `NewSubagentToolEnv` skips permissions and the todos gate. No `agent:`
-  ⇒ the same core set on the parent model. Do not move to ADK's
-  `agenttool` — it drops ask's plugins, memory service, and job UI.
+- `task` (`cmd/ask/agent_tools_task.go`) runs a def as a sub-agent
+  session (`.claude/rules/tools.md`, Sub-agents) on the parent's
+  provider/model; `provider:` repins (model resets to that provider's
+  configured/default unless `model:` is set); permissions are skipped.
+  A call sets `agent` or `provider`, never both: `provider` (with an
+  optional `model`) runs the standard core set instead of a def. Do not
+  move to ADK's `agenttool` — it drops ask's plugins, memory service, and
+  job UI.
 - A named agent's body heads its system prompt
   (`RunOptions.AgentInstructions`), followed by everything a tab in the
   same directory gets: `<env>`, the project's instructions, rules, linked

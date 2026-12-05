@@ -15,6 +15,7 @@ package main
 // the parent session's tab inside a subagentMsg.
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +57,7 @@ type subagentInfo struct {
 	prompt      string
 	provider    string
 	model       string
+	effort      string
 	sessionID   string
 	state       subagentState
 	started     time.Time
@@ -94,6 +96,7 @@ type subagentSpec struct {
 	def         *subagentDef
 	provider    string
 	model       string
+	effort      string
 	// inline marks the first run as waited on by a foreground task call,
 	// which takes its outcome instead of a report.
 	inline bool
@@ -107,6 +110,7 @@ type subagent struct {
 	description string
 	prompt      string
 	provider    string
+	effort      string
 
 	mu        sync.Mutex
 	model     string
@@ -249,6 +253,7 @@ func (r *subagentRegistry) start(spec subagentSpec) (*subagent, error) {
 		prompt:      spec.prompt,
 		provider:    spec.provider,
 		model:       spec.model,
+		effort:      spec.effort,
 	}
 	if spec.def != nil {
 		a.agentName = spec.def.Name
@@ -291,7 +296,7 @@ func (r *subagentRegistry) startSession(a *subagent, def *subagentDef, resumeID 
 		Cwd:                p.args.Cwd,
 		TabID:              p.args.TabID,
 		Model:              a.model,
-		Effort:             p.args.Effort,
+		Effort:             cmp.Or(a.effort, p.args.Effort),
 		SkipAllPermissions: true,
 		AddedDirs:          p.args.AddedDirs,
 		Background:         true,
@@ -522,6 +527,7 @@ func (a *subagent) info() subagentInfo {
 		prompt:      a.prompt,
 		provider:    a.provider,
 		model:       a.model,
+		effort:      a.effort,
 		sessionID:   a.sessionID,
 		state:       a.state,
 		started:     a.started,
@@ -820,6 +826,7 @@ type subagentRecord struct {
 	Prompt      string        `json:"prompt"`
 	Provider    string        `json:"provider"`
 	Model       string        `json:"model,omitempty"`
+	Effort      string        `json:"effort,omitempty"`
 	SessionID   string        `json:"session_id"`
 	State       subagentState `json:"state"`
 	Started     time.Time     `json:"started,omitzero"`
@@ -899,6 +906,7 @@ func (a *subagent) record() subagentRecord {
 		Prompt:      a.prompt,
 		Provider:    a.provider,
 		Model:       a.model,
+		Effort:      a.effort,
 		SessionID:   a.sessionID,
 		State:       a.state,
 		Started:     a.started,
@@ -960,6 +968,7 @@ func subagentFromRecord(r *subagentRegistry, rec subagentRecord) *subagent {
 		prompt:      rec.Prompt,
 		provider:    rec.Provider,
 		model:       rec.Model,
+		effort:      rec.Effort,
 		sessionID:   rec.SessionID,
 		state:       state,
 		gen:         1,
@@ -1012,6 +1021,7 @@ func subagentInfoFromRecord(rec subagentRecord) subagentInfo {
 		prompt:      rec.Prompt,
 		provider:    rec.Provider,
 		model:       rec.Model,
+		effort:      rec.Effort,
 		sessionID:   rec.SessionID,
 		state:       state,
 		started:     rec.Started,

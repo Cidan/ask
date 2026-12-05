@@ -314,10 +314,15 @@ The agent has `workflow_list` / `workflow_get` / `workflow_create` /
   `SKILL.md` (frontmatter `name`, `description`, optional `user-invocable`)
   whose body loads only when used. User-invocable skills appear as
   `/name` in the slash popover.
-- **Subagents** are markdown files with frontmatter `name`, `description`,
-  `tools`, `model`, and ask's `provider`; the body is the system prompt.
-  The agent's `task` tool runs them — on a different provider than the
-  parent when the definition says so.
+- **Subagents** can be defined in markdown files (frontmatter `name`,
+  `description`, `tools`, `model`, and ask's `provider`; system-prompt
+  body). The agent's `task` tool runs a definition on its pinned
+  `provider` and `model`, otherwise the parent session's. Without a
+  definition, `task` names a provider and optional model (default: its
+  configured model) and runs the standard coding tool set. A call names
+  a definition or a provider, never both. Either form takes optional
+  reasoning effort (default: parent session's). `agent_models` lists
+  configured providers, their models, and effort levels per provider.
 - **Plugins** use the Claude Code plugin-marketplace format unchanged
   (`.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`,
   `skills/`, `agents/`, `commands/`, plus ask's `workflows/`). A plugin
