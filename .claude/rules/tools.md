@@ -61,9 +61,10 @@ tools outside a workflow run, and — only during a workflow run —
 `finish_workflow` on the final step (`save_artifact` / `load_artifacts`
 on every step, `WorkflowStepTools`). `end_turn` is therefore absent from
 ordinary chat turns. A tab's coding agent also gets the sub-agent tools
-`task`, `agent_send`, `agent_status`, `agent_stop`
+`task`, `agent_models`, `agent_send`, `agent_status`, `agent_stop`
 (`subagentParentTools`); a sub-agent session gets `agent_send` and
-`agent_status` in their peer form (`subagentPeerTools`) and no `task`. They
+`agent_status` in their peer form (`subagentPeerTools`) and no `task` or
+`agent_models`. They
 exist only in the TUI (`cmd/ask/agent_tools_task.go`); `pkg/tools.CoreTools`
 is the same list without them. The `ask_user_question` and `finalized_plan` tools still
 exist in `pkg/tools/ask.go` (and their TUI aliases) but are no longer
@@ -96,7 +97,9 @@ decisions rather than only after a `search_tools` round-trip; flip it to
 cheap calibrated judgment while triaging instead of reading every item),
 and the sub-agent tools (`agent_send` / `agent_status` / `agent_stop` sit
 beside `task` because the user asked for the main agent to coordinate its
-sub-agents at any point, and a report wait replaces `job_output`'s).
+sub-agents at any point, and a report wait replaces `job_output`'s;
+`agent_models` sits beside `task` because a `task` call without `agent`
+must name a provider id, and that tool lists them).
 
 ## decide (`pkg/tools/decide.go`)
 
@@ -510,8 +513,8 @@ and protocol (`subagentPromptSection`, appended by
 `subagentPeerTools` (a named agent: `subagentTools` for its grants plus the
 peer tools), borrows the parent's MCP servers (`deferredTools` appends
 `parent.mcp.Tools()`; no manager of its own), and has its own file
-tracker, jobs, and gate. It runs on the parent's provider/model unless a
-named definition pins one.
+tracker, jobs, and gate. It runs on the provider, model, and effort its
+`task` call resolved (below), kept for every later run.
 
 - **Runs and reports.** A run is the turns from the message that woke the
   sub-agent until its session goes idle. The report is the last model
@@ -537,6 +540,31 @@ named definition pins one.
   `tools.SteerYieldGrace` `detach`es the run to the report path and
   returns `agentTaskYieldNote`; the turn's cancellation stops it.
   `run_in_background` returns the label at once.
+- **Target** (`subagentTarget`, resolved before anything starts; every
+  refusal is the call's error). A call sets exactly one of `agent` and
+  `provider`; `model` only rides with `provider`. `agent` runs the
+  definition (`engine.FindSubagent`) on the parent's provider and model;
+  a pinned `provider:` other than the parent's resets the model, a pinned
+  `model:` overrides it. `provider` runs the standard tool set on that
+  provider. The provider must be registered (`providers.Get`, no
+  `providerByID` fallback) and, unless it is the parent's,
+  `providers.ProviderConfigured`. An empty model resolves through
+  `providers.ResolveModelID` (configured, else default); a given one
+  through `CanonicalModelID` with `subagentForeignModel` as the fallback,
+  so an id the provider calls foreign (Vertex drops `claude-` and the
+  like) is refused instead of silently swapped. `effort` must match one of
+  the provider's `EffortOptions` (case-insensitive, stored as listed);
+  empty takes the parent's `args.Effort`. The result carries the
+  resolved `provider`, `model`, and `effort`.
+- **agent_models** lists `providers.All()` filtered to the configured ones
+  (the parent's always), optionally to one `provider` and to ids
+  containing `query`: per provider the model an omitted `model` resolves
+  to, `EffortOptions`, and the models, marking what the parent runs on.
+  Models come from the model catalog's cache (`cachedModelOptions`), else
+  a live `ListModels` per provider (concurrent, `modelCatalogLoadTimeout`)
+  whose success is cached for the picker too, else `ModelOptions` with
+  the failure as a note. At most `subagentModelsShown` (50) per provider;
+  the rest is counted.
 - **agent_send** (parent): `send` frames the message ("Message from the
   parent agent:") and `deliver`s it — `gate.Steer` into a running turn,
   else a new run (`queueTurn`), resuming the stored session when none is
@@ -569,7 +597,9 @@ named definition pins one.
   call made on its behalf (`recordSpend`) is also recorded on the parent
   as `spendSubagent`.
 - **Persistence**: `<parent session id>.subagents.json` beside the
-  parent's transcript (`subagentRecord`), saved on every state change. A
+  parent's transcript (`subagentRecord`: provider, model, and effort
+  included, so a resumed sub-agent session starts at its own effort, not
+  the parent's), saved on every state change. A
   parent started with `SessionID` `load`s them, none live; a record saved
   running restores `interrupted` and delivered. `closeAll` (parent
   shutdown) interrupts running ones and shuts every live session down.

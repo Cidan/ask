@@ -115,6 +115,9 @@ func newSubagentChild(m *model, info subagentInfo) *model {
 		c.provider = p
 	}
 	c.providerModel = info.model
+	if info.effort != "" {
+		c.providerEffort = info.effort
+	}
 	c.tabTitle = info.label
 	c.toast = m.toast
 	c.subagentLink = &subagentLink{parentTabID: m.id, label: info.label, info: info}
@@ -314,6 +317,9 @@ func (m model) applySubagentMsg(msg subagentMsg) (model, tea.Cmd) {
 	if c := v.child; c != nil {
 		c.subagentLink.info = msg.info
 		c.providerModel = msg.info.model
+		if msg.info.effort != "" {
+			c.providerEffort = msg.info.effort
+		}
 		if msg.sessProc != nil {
 			c.proc = msg.sessProc
 		}
