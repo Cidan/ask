@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"image"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -616,5 +618,166 @@ func TestSelection_CopyOverSSHUsesOSC52(t *testing.T) {
 	raw, result := runCopyCmd(t, copyTextCmd(NewToastModel(40, time.Second), "remote text"))
 	if raw != clipboardOSC52("remote text", false) || !strings.Contains(result.(toastShowMsg).text, "copied") {
 		t.Fatalf("ssh copy raw %q toast %v", raw, result)
+	}
+}
+
+func TestSelection_CtrlLeftClickCopiesActiveSelection(t *testing.T) {
+	h := newChatHarness(t, "linux", 80, 20)
+	h.m.appendResponse("platform copy words")
+	h.sweep("copy", "copy")
+	if !h.m.selActive {
+		t.Fatal("expected active selection")
+	}
+	var cmd tea.Cmd
+	h.m, cmd = runUpdate(t, h.m, tea.MouseClickMsg{X: 1, Y: 1, Button: tea.MouseLeft, Mod: tea.ModCtrl})
+	if h.m.selActive || cmd == nil {
+		t.Fatal("Ctrl+LeftClick must copy and clear active selection")
+	}
+	_, result := runCopyCmd(t, cmd)
+	if h.copied != "copy" || !strings.Contains(result.(toastShowMsg).text, "copied") {
+		t.Fatalf("Ctrl+LeftClick copied %q, toast %v", h.copied, result)
+	}
+}
+
+func TestSelection_RightClickOverSidebarCopiesInsteadOfSwitchingTabs(t *testing.T) {
+	withClipboardStubs(t, "linux", map[string]bool{}, nil)
+	clipboardGetenv = func(key string) string {
+		if key == "SSH_TTY" {
+			return "/dev/pts/1"
+		}
+		return ""
+	}
+	a := testAppWithTwoTabs(t)
+	a.active = 0
+	a.tabs[0].toast = NewToastModel(40, time.Second)
+	next, _ := a.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	a = asApp(t, next)
+	a.tabs[0].appendResponse("sidebar copy check")
+	a.tabs[0].layout()
+	_ = a.tabs[0].View()
+	// Sweep "copy" in tab 0.
+	rows := a.tabs[0].fc.chatRows
+	col, row := -1, -1
+	for i, r := range rows {
+		if !r.ok {
+			continue
+		}
+		plain := xansi.Strip(a.tabs[0].history[r.entry].wrapped[r.line])
+		if idx := strings.Index(plain, "copy"); idx >= 0 {
+			col = idx
+			row = i + a.tabs[0].chat.style.GetPaddingTop()
+			break
+		}
+	}
+	if col < 0 {
+		t.Fatal("could not locate copy token in rendered chat")
+	}
+	next, _ = a.Update(tea.MouseClickMsg{X: col, Y: row, Button: tea.MouseLeft})
+	a = asApp(t, next)
+	next, _ = a.Update(tea.MouseMotionMsg{X: col + 3, Y: row, Button: tea.MouseLeft})
+	a = asApp(t, next)
+	next, _ = a.Update(tea.MouseReleaseMsg{X: col + 3, Y: row, Button: tea.MouseLeft})
+	a = asApp(t, next)
+	if !a.tabs[0].selActive {
+		t.Fatal("expected active selection after drag release")
+	}
+
+	// Right-click over the sidebar column (X >= bodyWidth).
+	var cmd tea.Cmd
+	next, cmd = a.Update(tea.MouseClickMsg{X: a.bodyWidth() + 4, Y: 5, Button: tea.MouseRight})
+	a = asApp(t, next)
+	if a.active != 0 {
+		t.Fatalf("right-click over sidebar switched active tab to %d", a.active)
+	}
+	if a.tabs[0].selActive {
+		t.Fatal("right-click over sidebar must copy and clear selection")
+	}
+	raw, result := runCopyCmd(t, cmd)
+	if raw != clipboardOSC52("copy", false) || !strings.Contains(result.(toastShowMsg).text, "copied") {
+		t.Fatalf("sidebar right-click raw=%q toast=%v", raw, result)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestSelection_ProgramRightClickOverSSHEmitsOSC52(t *testing.T) {
+	withClipboardStubs(t, "linux", map[string]bool{}, func(name, stdin string, args ...string) error {
+		t.Fatalf("clipboardRun must not fork over SSH; ran %s %v", name, args)
+		return nil
+	})
+	clipboardGetenv = func(key string) string {
+		if key == "SSH_TTY" {
+			return "/dev/pts/1"
+		}
+		return ""
+	}
+	m := newTestModel(t, newFakeProvider())
+	m.toast = NewToastModel(40, time.Second)
+	m.appendResponse("alpha target omega")
+	a := newApp([]*model{&m}, 0)
+	a.width, a.height = 100, 24
+	a.tabs[0].width, a.tabs[0].height = a.bodyWidth(), a.bodyHeight()
+	a.tabs[0].layout()
+	_ = a.tabs[0].View()
+
+	col, row := -1, -1
+	for i, r := range a.tabs[0].fc.chatRows {
+		if !r.ok {
+			continue
+		}
+		plain := xansi.Strip(a.tabs[0].history[r.entry].wrapped[r.line])
+		if idx := strings.Index(plain, "target"); idx >= 0 {
+			col = idx
+			row = i + a.tabs[0].chat.style.GetPaddingTop()
+			break
+		}
+	}
+	if col < 0 {
+		t.Fatal("could not locate target token")
+	}
+
+	var out syncBuffer
+	sgr := fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<32;%d;%dM\x1b[<0;%d;%dm\x1b[<2;%d;%dM",
+		col+1, row+1,
+		col+len("target"), row+1,
+		col+len("target"), row+1,
+		col+2, row+1,
+	)
+	p := tea.NewProgram(a, tea.WithInput(strings.NewReader(sgr)), tea.WithOutput(&out), tea.WithWindowSize(100, 24), tea.WithFPS(120))
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Run()
+		done <- err
+	}()
+
+	want := clipboardOSC52("target", false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(out.String(), want) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.Quit()
+	if err := <-done; err != nil {
+		t.Fatalf("program exited with error: %v", err)
+	}
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("program output did not contain OSC 52 payload %q", want)
 	}
 }

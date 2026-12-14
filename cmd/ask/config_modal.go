@@ -422,6 +422,7 @@ func (m model) setConfigChoice(row configRow, idx int) (tea.Model, tea.Cmd) {
 	}
 	label := row.label + " → " + row.options[idx]
 	var err error
+	var afterCmd tea.Cmd
 	switch row.id {
 	case "theme":
 		m = m.previewTheme(idx)
@@ -432,6 +433,16 @@ func (m model) setConfigChoice(row configRow, idx int) (tea.Model, tea.Cmd) {
 		m.toolOutputMode = toolOutputMode(value)
 		_, err = saveConfigWith(func(c *askConfig) { c.UI.ToolOutput = value })
 		(&m).refreshHistory()
+	case "notifications":
+		stored := value
+		if stored == string(notifyModeAuto) {
+			stored = ""
+		}
+		_, err = saveConfigWith(func(c *askConfig) { c.UI.Notifications = stored })
+		if err == nil {
+			mode := parseNotifyMode(value)
+			afterCmd = func() tea.Msg { return notifyModeChangedMsg{mode: mode} }
+		}
 	case "provider":
 		_, err = saveConfigWith(func(c *askConfig) { c.Provider = value })
 		label += " (applies to new tabs)"
@@ -474,7 +485,7 @@ func (m model) setConfigChoice(row configRow, idx int) (tea.Model, tea.Cmd) {
 	if m.config != nil {
 		m.config.say("✓ "+label, false)
 	}
-	return m, nil
+	return m, afterCmd
 }
 
 // cycleIssueProviderDir moves the project's issue provider to the next

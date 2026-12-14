@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	uv "github.com/charmbracelet/ultraviolet"
+	xansi "github.com/charmbracelet/x/ansi"
 )
 
 type app struct {
@@ -43,6 +46,11 @@ type app struct {
 	// keyboard. The list cursor is a.active — there is deliberately
 	// no separate selection state.
 	sidebarFocus bool
+
+	notifyMode      notifyMode
+	notifyCaps      notifyCaps
+	notifySeq       *atomic.Uint64
+	terminalBlurred bool
 }
 
 // newApp wraps the startup tabs — the first tab, or the saved tabs
@@ -56,11 +64,13 @@ func newApp(tabs []*model, active int) app {
 		nextID = max(nextID, t.id+1)
 	}
 	return app{
-		tabs:   tabs,
-		active: active,
-		nextID: nextID,
-		width:  tabs[0].width,
-		height: tabs[0].height,
+		tabs:       tabs,
+		active:     active,
+		nextID:     nextID,
+		width:      tabs[0].width,
+		height:     tabs[0].height,
+		notifyMode: notifyModeAuto,
+		notifySeq:  &atomic.Uint64{},
 	}
 }
 
@@ -106,6 +116,7 @@ func (a app) Init() tea.Cmd {
 	cmds = append(cmds, planUsageTickCmd())
 	cmds = append(cmds, a.planUsageFetchCmds()...)
 	cmds = append(cmds, watcherTickCmd(), watcherPollCmd(globalWatcherHub))
+	cmds = append(cmds, notifyProbeCmd())
 	return tea.Batch(cmds...)
 }
 
@@ -137,12 +148,34 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 	case quitAppMsg:
 		return a.quitApp()
 
+	case tea.FocusMsg:
+		a.notifyCaps.focusReporting = true
+		a.terminalBlurred = false
+		return a, nil
+	case tea.BlurMsg:
+		a.notifyCaps.focusReporting = true
+		a.terminalBlurred = true
+		return a, nil
+	case tea.ModeReportMsg:
+		if m.Mode == xansi.ModeFocusEvent && (m.Value.IsSet() || m.Value.IsReset()) {
+			a.notifyCaps.focusReporting = true
+		}
+		return a, nil
+	case uv.UnknownOscEvent:
+		if detectOSC99Support(string(m)) {
+			a.notifyCaps.osc99 = true
+		}
+		return a, nil
+	case notifyModeChangedMsg:
+		a.notifyMode = m.mode
+		return a, nil
+
 	case tea.ResumeMsg:
 		a.suspending = false
 		// herdr dropped ask from the pane while its shell prompt was back.
 		herdrPane.Reclaim()
 		globalWatcherHub.resume()
-		return a, nil
+		return a, notifyProbeCmd()
 
 	case watcherTickMsg:
 		return a, tea.Batch(watcherTickCmd(), watcherPollCmd(globalWatcherHub))
@@ -188,10 +221,11 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return a.dispatchActive(msg)
 
 	case tea.MouseClickMsg:
-		// Clicks landing on the sidebar column switch to the card
-		// under the cursor; chrome rows absorb. Everything left of
-		// the column is the active tab's business.
-		if a.sidebarVisible() && m.X >= a.bodyWidth() {
+		// Left clicks landing on the sidebar column switch to the card
+		// under the cursor; chrome rows absorb. Right clicks (and macOS
+		// Ctrl+left clicks) still go to the active tab so copying a
+		// selection works even when the pointer rests over the sidebar.
+		if a.sidebarVisible() && m.X >= a.bodyWidth() && m.Button == tea.MouseLeft && m.Mod&tea.ModCtrl == 0 {
 			if a.sidebarWatchersAt(m.Y) {
 				a.sidebarFocus = false
 				t := a.activeTab()
@@ -266,22 +300,29 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 		return a.dispatchByTabID(m.tabID, msg)
 
 	case askToolRequestMsg:
-		return a.dispatchByTabID(m.tabID, msg)
+		return a.dispatchModalRequest(m.tabID, msg, modeAskQuestion, "Answer required")
 	case finalizedPlanRequestMsg:
-		return a.dispatchByTabID(m.tabID, msg)
+		return a.dispatchModalRequest(m.tabID, msg, modeFinalizedPlan, "Plan prepared for review")
 	case approvalRequestMsg:
-		if globalWatcherHub.parkApproval(m) {
-			return a, nil
+		if name, parked := globalWatcherHub.parkApprovalNamed(m); parked {
+			isActive := a.activeTab().screen == screenWatchers
+			return a, a.notifyTabCmd(notifyAwaitingInput, isActive, watcherNotificationTitle(name), approvalNotificationBody(m.toolName), true)
 		}
-		return a.dispatchByTabID(m.tabID, msg)
+		return a.dispatchModalRequest(m.tabID, msg, modeApproval, approvalNotificationBody(m.toolName))
 	case sudoPasswordRequestedMsg:
-		return a.dispatchByTabID(m.tabID, msg)
+		return a.dispatchModalRequest(m.tabID, msg, modeSudoPassword, "Password required for sudo")
 	case sudoPasswordDismissMsg:
 		return a.dispatchByTabID(m.tabID, msg)
 	case mcpAuthPromptRequestedMsg:
-		return a.dispatchByTabID(m.tabID, msg)
+		return a.dispatchModalRequest(m.tabID, msg, modeMCPAuth, mcpAuthNotificationBody(m.serverName))
 	case mcpAuthDismissMsg:
 		return a.dispatchByTabID(m.tabID, msg)
+	case turnCompleteMsg:
+		return a.handleTurnComplete(m)
+	case WorkflowDoneMsg:
+		return a.handleWorkflowFinished(m.TabID, msg, false)
+	case WorkflowFailedMsg:
+		return a.handleWorkflowFinished(m.TabID, msg, true)
 	case shellBatchMsg:
 		return a.dispatchByTabID(m.tabID, msg)
 	case providerInitLoadedMsg:
@@ -429,12 +470,161 @@ func (a app) dispatchByTabID(tabID int, msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
-// dispatchToast forwards a toast message to the tab that owns the toast
-// with that id. A toast from a tab that has since closed is dropped.
+// shouldNotify reports whether an event should emit a desktop notification
+// and whether the terminal should be instructed to present it even when
+// focused (used for background tabs awaiting input).
+func (a app) shouldNotify(kind notifyKind, isActiveTab bool) (send bool, forceShow bool) {
+	if a.notifyMode == notifyModeOff {
+		return false, false
+	}
+	if kind == notifyAwaitingInput && !isActiveTab {
+		return true, true
+	}
+	if a.notifyCaps.focusReporting && !a.terminalBlurred {
+		return false, false
+	}
+	return true, false
+}
+
+func (a app) notifyTabCmd(kind notifyKind, isActiveTab bool, title, body string, urgent bool) tea.Cmd {
+	send, forceShow := a.shouldNotify(kind, isActiveTab)
+	if !send {
+		return nil
+	}
+	n := desktopNotification{
+		Title:     title,
+		Body:      body,
+		Urgent:    urgent,
+		ForceShow: forceShow,
+	}
+	return selectNotifier(
+		a.notifyMode,
+		a.notifyCaps,
+		forceShow,
+		notifyGOOS,
+		notifyGetenv,
+		notifyLookPath,
+		notifyRun,
+		a.notifySeq,
+	).Send(n)
+}
+
+func approvalNotificationBody(toolName string) string {
+	if toolName == "" {
+		return "Tool call approval required"
+	}
+	return "Tool approval required: " + toolName
+}
+
+func mcpAuthNotificationBody(serverName string) string {
+	if serverName == "" {
+		return "MCP server authorization required"
+	}
+	return "Authorization required: " + serverName
+}
+
+func (a app) dispatchModalRequest(tabID int, msg tea.Msg, wantMode viewMode, body string) (tea.Model, tea.Cmd) {
+	idx := a.indexOfTab(tabID)
+	var prevMode viewMode
+	var prevPending int
+	if idx >= 0 {
+		prevMode = a.tabs[idx].mode
+		prevPending = len(a.tabs[idx].pendingModals)
+	}
+	next, cmd := a.dispatchByTabID(tabID, msg)
+	na, ok := next.(app)
+	if !ok || idx < 0 || idx >= len(na.tabs) {
+		return next, cmd
+	}
+	t := na.tabs[idx]
+	accepted := t.workflowRun == nil &&
+		((t.mode == wantMode && prevMode != wantMode) || len(t.pendingModals) > prevPending)
+	if !accepted {
+		return na, cmd
+	}
+	nc := na.notifyTabCmd(notifyAwaitingInput, idx == na.active, notificationTitle(t.sidebarTitle()), body, true)
+	if nc == nil {
+		return na, cmd
+	}
+	return na, tea.Batch(cmd, nc)
+}
+
+func (a app) handleTurnComplete(msg turnCompleteMsg) (tea.Model, tea.Cmd) {
+	type doneTab struct {
+		idx    int
+		failed bool
+	}
+	var done []doneTab
+	for i, t := range a.tabs {
+		if t.matchesTabID(msg.tabID, msg.proc) && t.workflowRun == nil && t.pendingWorkflow == nil && !t.lastTurnCancelled {
+			done = append(done, doneTab{idx: i, failed: t.lastTurnFailed})
+		}
+	}
+	next, cmd := a.broadcast(msg)
+	na, ok := next.(app)
+	if !ok || len(done) == 0 {
+		return next, cmd
+	}
+	var cmds []tea.Cmd
+	if cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	for _, d := range done {
+		if d.idx >= len(na.tabs) {
+			continue
+		}
+		body := "Turn completed"
+		if d.failed {
+			body = "Turn failed"
+		}
+		if nc := na.notifyTabCmd(notifyDone, d.idx == na.active, notificationTitle(na.tabs[d.idx].sidebarTitle()), body, d.failed); nc != nil {
+			cmds = append(cmds, nc)
+		}
+	}
+	if len(cmds) == 0 {
+		return na, nil
+	}
+	return na, tea.Batch(cmds...)
+}
+
+func (a app) handleWorkflowFinished(tabID int, msg tea.Msg, failed bool) (tea.Model, tea.Cmd) {
+	idx := a.indexOfTab(tabID)
+	var wfName string
+	hadRun := false
+	if idx >= 0 && a.tabs[idx].workflowRun != nil {
+		hadRun = true
+		wfName = a.tabs[idx].workflowRun.Workflow.Name
+	}
+	next, cmd := a.broadcast(msg)
+	na, ok := next.(app)
+	if !ok || !hadRun || idx < 0 || idx >= len(na.tabs) {
+		return next, cmd
+	}
+	body := "Workflow completed"
+	if failed {
+		body = "Workflow failed"
+	}
+	if wfName != "" {
+		body += ": " + wfName
+	}
+	nc := na.notifyTabCmd(notifyDone, idx == na.active, notificationTitle(na.tabs[idx].sidebarTitle()), body, failed)
+	if nc == nil {
+		return na, cmd
+	}
+	return na, tea.Batch(cmd, nc)
+}
+
+// dispatchToast forwards a toast message to the tab (or sub-agent child) that
+// owns the toast with that id. A toast from a closed tab is dropped.
 func (a app) dispatchToast(toastID int, msg tea.Msg) (tea.Model, tea.Cmd) {
 	for _, t := range a.tabs {
 		if t.toast != nil && t.toast.id == toastID {
 			return a.dispatchByTabID(t.id, msg)
+		}
+		for _, sa := range t.subagents {
+			if sa.child != nil && sa.child.toast != nil && sa.child.toast.id == toastID {
+				return a, updateChild(sa.child, msg)
+			}
 		}
 	}
 	return a, nil

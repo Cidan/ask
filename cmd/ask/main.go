@@ -324,6 +324,7 @@ func main() {
 		tabs = []*model{first}
 	}
 	a := newApp(tabs, active)
+	a.notifyMode = parseNotifyMode(cfg.UI.Notifications)
 	herdr.DebugLog = debugLog
 	herdrPane = herdr.FromEnv(os.Getenv)
 	p := tea.NewProgram(a, tea.WithFPS(120))

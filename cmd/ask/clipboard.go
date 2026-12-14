@@ -63,9 +63,7 @@ func clipboardWritersFor(goos string) []clipboardWriter {
 // clipboard belongs to the terminal on the far end, and only OSC 52
 // reaches it.
 func clipboardOverSSH() bool {
-	return clipboardGetenv("SSH_TTY") != "" ||
-		clipboardGetenv("SSH_CONNECTION") != "" ||
-		clipboardGetenv("SSH_CLIENT") != ""
+	return envOverSSH(clipboardGetenv)
 }
 
 // clipboardCopyText writes s to the OS clipboard through a platform
@@ -104,21 +102,29 @@ func clipboardCopyText(s string) error {
 	return fmt.Errorf("no clipboard binary available (tried %s)", strings.Join(tried, ", "))
 }
 
-// clipboardOSC52 returns the terminal escape bytes that set both the
-// CLIPBOARD and the PRIMARY selection to s: one OSC 52 per target,
-// because the multi-target form ("cp") is not honoured by every
-// emulator. Inside tmux the plain sequences go out first — tmux
-// forwards them to the outer terminal itself when `set-clipboard` is
-// `on` — followed by the same bytes in a DCS passthrough envelope,
-// which tmux hands through untouched when `allow-passthrough` is on.
-// Either tmux setting is enough; tmux drops whichever form it is not
-// configured for. Pure function: no env reads, no I/O.
-func clipboardOSC52(s string, inTmux bool) string {
-	plain := xansi.SetSystemClipboard(s) + xansi.SetPrimaryClipboard(s)
-	if !inTmux {
+// clipboardOSC52ForMux returns the terminal escape bytes that set both the
+// PRIMARY and CLIPBOARD selections to s: one OSC 52 per target because the
+// multi-target form ("cp") is not honoured by every emulator, with CLIPBOARD
+// (`c`) emitted last so emulators without a PRIMARY selection cannot let `p`
+// interfere with `c`. Inside tmux or GNU screen the plain sequences go out
+// first — tmux forwards them when `set-clipboard` is `on` — followed by each
+// sequence in its own DCS passthrough envelope (`allow-passthrough on` in
+// tmux). Pure function: no env reads, no I/O.
+func clipboardOSC52ForMux(s string, mux termMux) string {
+	prim := xansi.SetPrimaryClipboard(s)
+	sys := xansi.SetSystemClipboard(s)
+	plain := prim + sys
+	if mux == termMuxNone {
 		return plain
 	}
-	return plain + xansi.TmuxPassthrough(plain)
+	return plain + wrapTermMux(prim, mux) + wrapTermMux(sys, mux)
+}
+
+func clipboardOSC52(s string, inTmux bool) string {
+	if inTmux {
+		return clipboardOSC52ForMux(s, termMuxTmux)
+	}
+	return clipboardOSC52ForMux(s, termMuxNone)
 }
 
 // clipboardOSC52Cmd hands the OSC 52 bytes to Bubble Tea as a raw write
@@ -128,7 +134,11 @@ func clipboardOSC52(s string, inTmux bool) string {
 // terminal still has to honour OSC 52 (kitty, Ghostty, WezTerm,
 // Alacritty, foot, iTerm2 and modern Terminal.app do).
 func clipboardOSC52Cmd(s string) tea.Cmd {
-	return tea.Raw(clipboardOSC52(s, clipboardGetenv("TMUX") != ""))
+	mux := detectTermMux(clipboardGetenv)
+	seq := clipboardOSC52ForMux(s, mux)
+	debugLog("clipboard osc52 bytes=%d seqLen=%d overSSH=%v mux=%d term=%q termProgram=%q",
+		len(s), len(seq), clipboardOverSSH(), mux, clipboardGetenv("TERM"), clipboardGetenv("TERM_PROGRAM"))
+	return tea.Raw(seq)
 }
 
 type imagePastedMsg struct {

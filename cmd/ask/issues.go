@@ -1483,6 +1483,9 @@ func (m model) issuesHandleMouse(msg tea.Msg) (model, tea.Cmd) {
 		onScrollbar := inBodyRows && hasOverflow && ev.X == s.scrollbarCol
 		switch ev.Button {
 		case tea.MouseLeft:
+			if ev.Mod&tea.ModCtrl != 0 && s.selActive {
+				return m.issuesCopySelectionAndClear()
+			}
 			if onScrollbar {
 				s.scrollbarDragging = true
 				issuesScrollByMouse(s, ev.Y)

@@ -480,8 +480,8 @@ func (m *model) effectiveModelID() string {
 // request is up or queued behind another modal. These never steal focus
 // (see dispatchByTabID); the badge is how the user finds them.
 func (m *model) needsUserInput() bool {
-	return m.mode == modeAskQuestion || m.mode == modeApproval || m.mode == modeSudoPassword || m.mode == modeMCPAuth ||
-		len(m.pendingModals) > 0
+	return m.mode == modeAskQuestion || m.mode == modeApproval || m.mode == modeFinalizedPlan ||
+		m.mode == modeSudoPassword || m.mode == modeMCPAuth || len(m.pendingModals) > 0
 }
 
 // sidebarBadge returns the attention glyph for the card's title row

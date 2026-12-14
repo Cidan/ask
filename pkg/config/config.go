@@ -224,6 +224,7 @@ type UIConfig struct {
 	CursorBlink        *bool          `json:"cursorBlink,omitempty"`
 	RenderDiffs        *bool          `json:"renderDiffs,omitempty"`
 	ToolOutput         string         `json:"toolOutput,omitempty"`
+	Notifications      string         `json:"notifications,omitempty"`
 	SkipAllPermissions *bool          `json:"skipAllPermissions,omitempty"`
 	Worktree           *bool          `json:"worktree,omitempty"`
 	Theme              string         `json:"theme,omitempty"`
