@@ -880,6 +880,13 @@ type model struct {
 	inputWaitSince time.Time
 	inputWaitSeen  bool
 
+	// lastTurnFailed / lastTurnCancelled record the outcome carried by
+	// providerDoneMsg until the paired turnCompleteMsg arrives so desktop
+	// notifications distinguish normal completion, errors, and explicit
+	// user cancellation.
+	lastTurnFailed    bool
+	lastTurnCancelled bool
+
 	finalizedPlan                  string
 	finalizedPlanWorkflow          string
 	finalizedPlanExplanation       string

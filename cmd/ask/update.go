@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -584,6 +585,8 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		}
 		m.responseActive = false
 		m.testBusy = false
+		m.lastTurnCancelled = errors.Is(msg.err, context.Canceled)
+		m.lastTurnFailed = !m.lastTurnCancelled && (msg.err != nil || msg.res.IsError)
 		debugLog("providerDoneMsg err=%v isError=%v resultLen=%d",
 			msg.err, msg.res.IsError, len(msg.res.Result))
 		m.dismissCancelTurnConfirmIfIdle()
@@ -679,6 +682,8 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		}
 		m.responseActive = false
 		m.testBusy = false
+		m.lastTurnFailed = false
+		m.lastTurnCancelled = false
 		m.status = ""
 		m.todos = nil
 		m.taskListExpanded = false
@@ -1251,6 +1256,9 @@ func (m model) Update(msg tea.Msg) (newModel tea.Model, cmd tea.Cmd) {
 		onScrollbar := inViewport && msg.X == m.width-1 && m.chat.TotalLineCount() > vpH
 		switch msg.Button {
 		case tea.MouseLeft:
+			if msg.Mod&tea.ModCtrl != 0 && m.selActive {
+				return m.copySelectionAndClear()
+			}
 			if onScrollbar {
 				m.scrollbarDragging = true
 				m.scrollViewportTo(msg.Y)
@@ -2047,6 +2055,7 @@ func (m model) cancelTurn() (model, tea.Cmd) {
 		return m, nil
 	}
 	m.responseActive = false
+	m.lastTurnCancelled = true
 	if m.subagentLink != nil {
 		m.appendHistory(outputStyle.Render(dimStyle.Render("✗ stopping · sub-agent " + m.subagentLink.label)))
 		return m, m.stopSubagentCmd()
@@ -2556,6 +2565,8 @@ func (m model) sendToProvider(line string) (tea.Model, tea.Cmd) {
 func (m model) dispatchProviderTurn(line string) (tea.Model, tea.Cmd) {
 	images := (&m).sentImages()
 	(&m).clearSelection()
+	m.lastTurnFailed = false
+	m.lastTurnCancelled = false
 
 	if m.busy() {
 		m.appendUserQueued(line, images...)

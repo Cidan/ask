@@ -571,18 +571,51 @@ lockstep (`.claude/rules/issues.md`).
 ## Clipboard and images (clipboard.go, kitty.go)
 
 - Text copy (`copyTextCmd` / `copyTextSilentCmd`) batches two cmds:
-  `clipboardOSC52Cmd` hands OSC 52 for both the CLIPBOARD (`c`) and
-  PRIMARY (`p`) selections to `tea.Raw` (kitty, foot and xterm paste
-  PRIMARY on Shift+Insert / middle-click, and the terminal never fills
-  it while ask owns the mouse); inside tmux the plain sequences go out
-  followed by the same bytes in `ansi.TmuxPassthrough`, since tmux
-  forwards the former only with `set-clipboard on` and the latter only
-  with `allow-passthrough on`. `clipboardCopyText` runs a binary that
+  `clipboardOSC52Cmd` hands OSC 52 for PRIMARY (`p`) then CLIPBOARD (`c`)
+  to `tea.Raw` (kitty, foot and xterm paste PRIMARY on Shift+Insert /
+  middle-click, and the terminal never fills it while ask owns the mouse;
+  `c` goes last so emulators without PRIMARY cannot let `p` interfere
+  with `c`); inside tmux (`TMUX` or `TERM=tmux*`) or GNU screen (`STY` or
+  `TERM=screen*`), the plain sequences go out followed by each sequence
+  in its own DCS passthrough envelope (`ansi.TmuxPassthrough` /
+  `ansi.ScreenPassthrough`). `clipboardCopyText` runs a binary that
   writes both selections — `pbcopy` on macOS; `wl-copy`, `xclip`,
   `xsel` on Linux — and its result drives the toast. Under SSH
   (`SSH_TTY` / `SSH_CONNECTION` / `SSH_CLIENT`) the binaries are
   skipped: they would talk to the remote display, and OSC 52 is the
-  copy. `clipboardGetenv` is the seam for both env probes.
+  copy. `clipboardGetenv` is the seam for both env probes. Right-clicks
+  over the sidebar bypass sidebar card selection and reach the active
+  tab, and `Ctrl+LeftClick` copies an active selection (macOS Ghostty
+  forwards Ctrl+Click as `MouseLeft+ModCtrl` while mouse reporting is
+  active).
+
+## Desktop notifications (notify.go)
+
+- `model.View` enables `v.ReportFocus = true`; `app.Init` probes focus
+  reporting (`DECRQM 1004`) and Kitty OSC 99 (`p=?`, wrapped for
+  tmux/screen). `app.Update` tracks `terminalFocused` from
+  `tea.FocusMsg`/`tea.BlurMsg` and updates `notifyCaps` from
+  `tea.ModeReportMsg` and `uv.UnknownOscEvent`.
+- Triggers: turn completion (`turnCompleteMsg`, distinguishing
+  completion vs error and skipping user cancellation / workflow steps),
+  workflow completion/failure (`WorkflowDoneMsg` / `WorkflowFailedMsg`),
+  and awaiting-input modals (`approvalRequestMsg`, `askToolRequestMsg`,
+  `finalizedPlanRequestMsg`, `sudoPasswordRequestedMsg`,
+  `mcpAuthPromptRequestedMsg`, plus watcher approvals parked on
+  `globalWatcherHub`).
+- Focus policy (`app.shouldNotify`): while focused, active-tab events
+  and tab completions are suppressed; background tabs (and watchers)
+  awaiting input still notify with `ForceShow: true` (`o=always` on OSC
+  99). When unfocused, every event notifies.
+- Backends (`notifier` interface, configured via `Config.UI.Notifications`
+  / `/config → Session → Notifications`: `auto`, `native`, `osc`, `bell`,
+  `off`): `auto` picks OSC over SSH and on macOS OSC-capable terminals
+  (OSC 99 if probed, OSC 9 on iTerm2, else OSC 777, wrapped for
+  tmux/screen), and local native (`notify-send` on Linux,
+  `terminal-notifier`/`osascript` on macOS, falling back to OSC on
+  error) locally when focus reporting is active or `ForceShow` is set.
+  Seams: `notifyGOOS`, `notifyGetenv`, `notifyLookPath`, `notifyRun`
+  (stubbed in `testmain_test.go` so tests never fork).
 - Image paste: Linux reads `wl-paste --list-types` and the first
   accepted mime (png/jpeg/gif/webp), no X11 path; macOS coerces the
   pasteboard with `osascript`. Raw bytes go to the provider; a PNG
@@ -643,7 +676,7 @@ lockstep (`.claude/rules/issues.md`).
 ## File map
 
 - App, tabs, layout: main.go, tabs.go, tab_state.go, types.go, update.go, view.go,
-  transcript.go, chatview.go, screens.go, sidebar.go, attention.go, keymap.go,
+  transcript.go, chatview.go, screens.go, sidebar.go, attention.go, notify.go, keymap.go,
   themes.go, toast.go, selection.go, chat_textmap.go, hyperlinks.go, list_nav.go,
   util.go, debug.go, aliases.go, herdr.go.
 - Chat and input: commands.go, paths.go, slashdescs.go, shell.go,

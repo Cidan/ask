@@ -72,6 +72,8 @@ func (m *model) herdrBlockedReason() string {
 		return "sudo password"
 	case modeAskQuestion:
 		return "answer a question"
+	case modeFinalizedPlan:
+		return "review a plan"
 	case modeMCPAuth:
 		return "authorize " + nonEmpty(m.mcpAuthServer, "an MCP server")
 	}

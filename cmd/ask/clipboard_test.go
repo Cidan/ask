@@ -230,13 +230,14 @@ func TestClipboardCopyText_PropagatesRunError(t *testing.T) {
 }
 
 // osc52Plain is the byte shape the terminal must receive for a plain
-// (non-tmux) copy: one OSC 52 for the CLIPBOARD selection (`c`) and one
-// for PRIMARY (`p`), each carrying the same base64 payload. Two
-// sequences rather than the multi-target "cp" form because not every
-// emulator parses more than one target character.
+// (non-multiplexer) copy: one OSC 52 for PRIMARY (`p`) followed by one for
+// CLIPBOARD (`c`), each carrying the same base64 payload. Two sequences rather
+// than the multi-target "cp" form because not every emulator parses more than
+// one target character, with `c` last so emulators without PRIMARY cannot let
+// `p` interfere with `c`.
 func osc52Plain(s string) string {
 	b64 := base64.StdEncoding.EncodeToString([]byte(s))
-	return "\x1b]52;c;" + b64 + "\x07" + "\x1b]52;p;" + b64 + "\x07"
+	return "\x1b]52;p;" + b64 + "\x07" + "\x1b]52;c;" + b64 + "\x07"
 }
 
 func TestClipboardOSC52_PlainSetsClipboardAndPrimary(t *testing.T) {
@@ -249,15 +250,19 @@ func TestClipboardOSC52_PlainSetsClipboardAndPrimary(t *testing.T) {
 	}
 }
 
-func TestClipboardOSC52_TmuxSendsPlainThenPassthrough(t *testing.T) {
+func TestClipboardOSC52_TmuxSendsPlainThenPerSequencePassthrough(t *testing.T) {
 	// tmux drops an application's OSC 52 unless `set-clipboard` is
 	// `on`, and drops a DCS passthrough unless `allow-passthrough` is
-	// on. Sending the plain sequences first and the same bytes inside
-	// the envelope second covers whichever the user enabled; ESCs
-	// inside the envelope are doubled so tmux unwraps to the original.
+	// on. Sending the plain sequences first and each OSC 52 in its own
+	// DCS passthrough envelope second covers whichever the user enabled;
+	// ESCs inside each envelope are doubled so tmux unwraps to the original.
 	got := clipboardOSC52("hi", true)
-	plain := osc52Plain("hi")
-	want := plain + "\x1bPtmux;" + strings.ReplaceAll(plain, "\x1b", "\x1b\x1b") + "\x1b\\"
+	b64 := base64.StdEncoding.EncodeToString([]byte("hi"))
+	prim := "\x1b]52;p;" + b64 + "\x07"
+	sys := "\x1b]52;c;" + b64 + "\x07"
+	want := prim + sys +
+		"\x1bPtmux;" + strings.ReplaceAll(prim, "\x1b", "\x1b\x1b") + "\x1b\\" +
+		"\x1bPtmux;" + strings.ReplaceAll(sys, "\x1b", "\x1b\x1b") + "\x1b\\"
 	if got != want {
 		t.Errorf("clipboardOSC52(tmux):\n got %q\nwant %q", got, want)
 	}
@@ -274,11 +279,34 @@ func TestClipboardOSC52Cmd_YieldsRawWrite(t *testing.T) {
 	}
 }
 
-func TestClipboardOSC52Cmd_WrapsForTmuxFromEnv(t *testing.T) {
+func TestClipboardOSC52Cmd_WrapsForTmuxFromEnvOrTerm(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{"TMUX env", map[string]string{"TMUX": "/tmp/tmux-1000/default,4242,0"}},
+		{"remote SSH inside local tmux TERM", map[string]string{"SSH_TTY": "/dev/pts/1", "TERM": "tmux-256color"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withClipboardStubs(t, "linux", map[string]bool{}, nil)
+			clipboardGetenv = func(key string) string { return tc.env[key] }
+			msg, ok := clipboardOSC52Cmd("payload")().(tea.RawMsg)
+			if !ok {
+				t.Fatalf("expected tea.RawMsg, got %T", msg)
+			}
+			if got := msg.Msg; got != clipboardOSC52("payload", true) {
+				t.Errorf("raw write = %q, want plain+passthrough %q", got, clipboardOSC52("payload", true))
+			}
+		})
+	}
+}
+
+func TestClipboardOSC52Cmd_WrapsForScreen(t *testing.T) {
 	withClipboardStubs(t, "linux", map[string]bool{}, nil)
 	clipboardGetenv = func(key string) string {
-		if key == "TMUX" {
-			return "/tmp/tmux-1000/default,4242,0"
+		if key == "STY" {
+			return "1234.pts-0.host"
 		}
 		return ""
 	}
@@ -286,8 +314,10 @@ func TestClipboardOSC52Cmd_WrapsForTmuxFromEnv(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected tea.RawMsg, got %T", msg)
 	}
-	if got := msg.Msg; got != clipboardOSC52("payload", true) {
-		t.Errorf("raw write under TMUX = %q, want plain+passthrough %q", got, clipboardOSC52("payload", true))
+	got, _ := msg.Msg.(string)
+	want := clipboardOSC52ForMux("payload", termMuxScreen)
+	if got != want || !strings.Contains(got, "\x1bP\x1b]52;c;") {
+		t.Errorf("screen raw write = %q, want %q", got, want)
 	}
 }
 

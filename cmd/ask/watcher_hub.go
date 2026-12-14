@@ -572,6 +572,13 @@ func (h *watcherHub) ownsTab(tabID int) bool {
 // parkApproval holds a watcher run's approval request until the user
 // answers it from the /watchers screen. False when no run owns the tab.
 func (h *watcherHub) parkApproval(msg approvalRequestMsg) bool {
+	_, ok := h.parkApprovalNamed(msg)
+	return ok
+}
+
+// parkApprovalNamed parks a watcher run's approval request and returns the
+// owning watcher's name alongside whether a live watcher owned the tab.
+func (h *watcherHub) parkApprovalNamed(msg approvalRequestMsg) (string, bool) {
 	h.mu.Lock()
 	var live *watcherLive
 	for _, l := range h.live {
@@ -581,7 +588,7 @@ func (h *watcherHub) parkApproval(msg approvalRequestMsg) bool {
 	}
 	if live == nil {
 		h.mu.Unlock()
-		return false
+		return "", false
 	}
 	live.approvals = append(live.approvals, &watcherApproval{
 		tool:  msg.toolName,
@@ -590,13 +597,14 @@ func (h *watcherHub) parkApproval(msg approvalRequestMsg) bool {
 		done:  make(chan struct{}),
 	})
 	head := live.approvals[0].tool
+	name := live.name
 	h.mu.Unlock()
-	debugLog("watcher %s: approval parked tool=%s", live.name, msg.toolName)
+	debugLog("watcher %s: approval parked tool=%s", name, msg.toolName)
 	h.updateWatcher(live.id, func(st *watcher.Status) {
 		st.Phase = watcher.PhaseApproval
 		st.Approval = head
 	})
-	return true
+	return name, true
 }
 
 // pendingApproval reports the tool the named watcher's run waits on, if
