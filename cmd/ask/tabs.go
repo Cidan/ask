@@ -100,13 +100,11 @@ func (a app) Init() tea.Cmd {
 	for _, t := range a.tabs {
 		cmds = append(cmds, t.Init())
 	}
-	// Keep the Claude usage limits in the sidebar current: arm the refresh
-	// tick, and poll immediately when a claude-code tab is already open so the
-	// bars appear without waiting a full interval.
-	cmds = append(cmds, claudeUsageTickCmd())
-	if a.hasClaudeCodeTab() {
-		cmds = append(cmds, claudeUsageFetchCmd())
-	}
+	// Keep subscription plan usage limits in the sidebar current: arm the
+	// refresh tick, and poll immediately for every open PlanUsageProvider so
+	// the footer appears without waiting a full interval.
+	cmds = append(cmds, planUsageTickCmd())
+	cmds = append(cmds, a.planUsageFetchCmds()...)
 	cmds = append(cmds, watcherTickCmd(), watcherPollCmd(globalWatcherHub))
 	return tea.Batch(cmds...)
 }
@@ -302,16 +300,13 @@ func (a app) Update(msg tea.Msg) (next tea.Model, cmd tea.Cmd) {
 	case toastExpireMsg:
 		return a.dispatchToast(m.id, msg)
 
-	case claudeUsageTickMsg:
-		// Re-arm the tick unconditionally so a claude-code tab opened later
-		// starts refreshing within one interval; only touch the network (and
-		// the user's OAuth token) while a claude-code tab is actually open.
-		cmds := []tea.Cmd{claudeUsageTickCmd()}
-		if a.hasClaudeCodeTab() {
-			cmds = append(cmds, claudeUsageFetchCmd())
-		}
+	case planUsageTickMsg:
+		// Re-arm the tick unconditionally so a subscription-provider tab opened
+		// later starts refreshing within one interval; only poll providers that
+		// have at least one open tab.
+		cmds := append([]tea.Cmd{planUsageTickCmd()}, a.planUsageFetchCmds()...)
 		return a, tea.Batch(cmds...)
-	case claudeUsageRefreshedMsg:
+	case planUsageRefreshedMsg:
 		// The fetch already updated the providers cache; returning re-renders
 		// the sidebar footer from it.
 		return a, nil
@@ -503,11 +498,15 @@ func (a app) openTab() (tea.Model, tea.Cmd) {
 		_ = os.Chdir(t.cwd)
 	}
 	initCmd := t.Init()
+	var usageCmd tea.Cmd
+	if t.provider != nil {
+		usageCmd = planUsageFetchCmd(t.provider.ID())
+	}
 	// bodyHeight depends on len(a.tabs) which just changed, so broadcast
 	// fresh dimensions before running the tab's init.
 	modAny, resizeCmd := a.broadcastResize()
 	a2 := modAny.(app)
-	return a2, tea.Batch(resizeCmd, initCmd)
+	return a2, tea.Batch(resizeCmd, initCmd, usageCmd)
 }
 
 // openPromptTab opens a tab in req.cwd, as Ctrl+T would from there, bound

@@ -673,10 +673,25 @@ func (m model) applyProviderModelSwitch(newProv Provider, model string) (tea.Mod
 	m = m.closeModelPicker()
 
 	probe := newProv.ProbeInit(m.sessionArgs())
-	if historyCmd != nil {
-		return m, tea.Batch(probe, historyCmd)
+	usageCmd := planUsageFetchCmd(newProv.ID())
+	var cmds []tea.Cmd
+	if probe != nil {
+		cmds = append(cmds, probe)
 	}
-	return m, probe
+	if historyCmd != nil {
+		cmds = append(cmds, historyCmd)
+	}
+	if usageCmd != nil {
+		cmds = append(cmds, usageCmd)
+	}
+	switch len(cmds) {
+	case 0:
+		return m, nil
+	case 1:
+		return m, cmds[0]
+	default:
+		return m, tea.Batch(cmds...)
+	}
 }
 
 func (m *model) applyVSProviderSwap(oldProvName string, newProv Provider) tea.Cmd {

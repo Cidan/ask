@@ -212,14 +212,18 @@ lockstep (`.claude/rules/issues.md`).
   came from another model) and the sum of recorded costs. Sessions saved
   before usage records restore nothing — never a guess from raw provider
   counts.
-- When any tab runs the `claude-code` provider, a usage footer pins to
-  the bottom of the column (`claude_usage.go`): colour-coded 5h / weekly
-  / Opus / Sonnet limit percentages plus resets and any extra-usage
-  dollar budget. Data comes from the account-global
-  `providers.CachedClaudeUsage()` cache, refreshed off-thread by a
-  perpetual `claudeUsageTickMsg` loop (armed in `app.Init`, re-armed in
-  `app.Update`) that polls the undocumented `/api/oauth/usage` endpoint.
-  `sidebarUsageFooterHeight` is reserved out of `sidebarVisibleCards`.
+- When the active tab runs a `providers.PlanUsageProvider` (`claude-code`
+  or `antigravity`), a plan usage footer pins to the bottom of the column
+  (`plan_usage.go`): colour-coded utilization percentages (`5h`, `wk`,
+  plus Claude's `op`/`sn` and dollar budget, or Antigravity's `gem`/`3p`
+  pools) and reset countdowns. Data comes from account-global caches via
+  `providers.CachedPlanUsage(id)` (Claude's `/api/oauth/usage` and
+  Antigravity's `agy usage --json`), refreshed off-thread by a perpetual
+  `planUsageTickMsg` loop (armed in `app.Init`, re-armed in `app.Update`)
+  for every open `PlanUsageProvider`, plus immediate refreshes on
+  `openTab` and `applyProviderModelSwitch`. `sidebarUsageFooterHeight`
+  returns the exact rendered row count and is reserved out of
+  `sidebarVisibleCards`.
 - Above it sits the watcher block (`watcher_sidebar.go`): one line per
   watcher drawn from the shared watcher state, its height
   (`sidebarWatcherFooterHeight`) reserved out of the cards the same way;
@@ -644,7 +648,7 @@ lockstep (`.claude/rules/issues.md`).
   util.go, debug.go, aliases.go, herdr.go.
 - Chat and input: commands.go, paths.go, slashdescs.go, shell.go,
   clipboard.go, kitty.go, kitty_diacritics.go, chat_images.go,
-  tool_output.go, tab_title.go, usage.go.
+  tool_output.go, tab_title.go, usage.go, plan_usage.go.
 - Overlays: ask_question.go, ask_wire.go, approval.go,
   finalized_plan.go, sudo_password.go, config.go, config_modal.go,
   config_modal_view.go, config_rows.go, config_box.go,
