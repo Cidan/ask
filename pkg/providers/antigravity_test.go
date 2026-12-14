@@ -344,6 +344,78 @@ func TestAgyTranscript(t *testing.T) {
 	}
 }
 
+func TestAgyTranscriptFit(t *testing.T) {
+	save := func(*genai.Blob) string { return "" }
+
+	// Build a multi-turn transcript with tool calls, tool results, and replies.
+	var contents []*genai.Content
+	contents = append(contents, &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "original task"}}})
+	for i := range 6 {
+		tag := fmt.Sprintf("turn-%d", i)
+		contents = append(contents,
+			&genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "read", Args: map[string]any{"path": tag}}}}},
+			&genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: "read", Response: map[string]any{"content": tag + " " + strings.Repeat("x", 400)}}}}},
+			&genai.Content{Role: "model", Parts: []*genai.Part{{Text: "done " + tag}}},
+		)
+	}
+
+	full := agyTranscript(contents, save)
+	if got := agyTranscriptFit(contents, len(full), save, nil); got != full {
+		t.Fatal("history within maxBytes must render identically to agyTranscript")
+	}
+	if got := agyTranscriptFit(contents, 0, save, nil); got != "" {
+		t.Fatalf("maxBytes=0 rendered %d bytes, want empty", len(got))
+	}
+
+	// Tool results pass through fit when provided.
+	var fitted []string
+	fit := func(tool, text string) string {
+		fitted = append(fitted, tool)
+		if len(text) > 50 {
+			return text[:50] + "...[cut]"
+		}
+		return text
+	}
+	withFit := agyTranscriptFit(contents, -1, save, fit)
+	if len(fitted) != 6 || len(withFit) >= len(full) {
+		t.Fatalf("fit ran %d times, len %d vs full %d", len(fitted), len(withFit), len(full))
+	}
+
+	// Tight budget keeps original task + elision notice + newest valid cut-point
+	// suffix, never starting the retained tail on a bare <tool_result>.
+	budget := 1500
+	trimmed := agyTranscriptFit(contents, budget, save, nil)
+	if len(trimmed) > budget {
+		t.Fatalf("trimmed length %d exceeds budget %d", len(trimmed), budget)
+	}
+	for _, want := range []string{"<conversation>\n<user>\noriginal task\n</user>\n", agyHistoryElidedWithHead, "done turn-5", "</conversation>"} {
+		if !strings.Contains(trimmed, want) {
+			t.Errorf("trimmed transcript missing %q:\n%s", want, trimmed)
+		}
+	}
+	afterNotice := trimmed[strings.Index(trimmed, agyHistoryElidedWithHead)+len(agyHistoryElidedWithHead):]
+	if strings.HasPrefix(afterNotice, "<tool_result") {
+		t.Fatalf("retained tail must not start on an orphaned tool result:\n%s", afterNotice)
+	}
+
+	// Oversized original request is not pinned when it would crowd out recent work.
+	bigHead := append([]*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: strings.Repeat("H", 2000)}}}}, contents[1:]...)
+	headless := agyTranscriptFit(bigHead, 1200, save, nil)
+	if len(headless) > 1200 {
+		t.Fatalf("headless length %d exceeds budget 1200", len(headless))
+	}
+	if !strings.Contains(headless, agyHistoryElidedHeadless) || !strings.Contains(headless, "done turn-5") {
+		t.Fatalf("oversized head should drop head and retain newest work:\n%s", headless)
+	}
+
+	// Single multi-byte UTF-8 entry exceeding maxBytes trims to valid UTF-8 <= maxBytes.
+	single := []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: strings.Repeat("日本語テスト\n", 100)}}}}
+	cutSingle := agyTranscriptFit(single, 600, save, nil)
+	if len(cutSingle) > 600 || !utf8.ValidString(cutSingle) || !strings.HasPrefix(cutSingle, "<conversation>\n") || !strings.HasSuffix(cutSingle, "</conversation>") {
+		t.Fatalf("single-entry trim invalid: len=%d validUTF8=%v\n%s", len(cutSingle), utf8.ValidString(cutSingle), cutSingle)
+	}
+}
+
 func TestAgyConversationID(t *testing.T) {
 	for id, want := range map[string]bool{
 		"07e12cb9-71eb-46b2-8330-dbeb249f5e07": true,

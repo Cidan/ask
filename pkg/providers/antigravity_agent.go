@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"google.golang.org/genai"
 )
@@ -43,6 +44,15 @@ const (
 	// agy cuts a message at about 192,000 characters without saying so; a
 	// longer one goes into the agent body instead.
 	agyMaxUserMessage = 180_000
+	// agyBytesPerToken matches agy's ByteApproximationTokenCounter: (len+2)/3.
+	agyBytesPerToken = 3
+	// agyMaxBaselineRatio is the largest share of the model's context window a
+	// rebuilt agent.md and its tool schemas may occupy (in agy's 3-byte tokens).
+	// agy's trajectory serializer computes maxMessageTokens = maxTokens -
+	// baselineTokens and fails if the remainder is <= 0; reserving half the
+	// window clears output reserves and tighter server-side input caps while
+	// leaving room for new turns after a rebuild.
+	agyMaxBaselineRatio = 0.50
 )
 
 // agyToolNote maps the names agy gives ask's tools back to the names ask's
@@ -50,6 +60,29 @@ const (
 const agyToolNote = "# Tools\n\nEvery tool these instructions describe is available to you as a function whose name carries the prefix `" + agyMCPToolPrefix + "`: `" + agyMCPToolPrefix + "read` is the `read` tool, `" + agyMCPToolPrefix + "bash` is the `bash` tool, and so on. Call them as functions; never write a tool call as text.\n"
 
 const agyHistoryNote = "The conversation below took place before this session started, and you are the assistant in it. Its tool calls and results are shown as text, but every tool is still available to you as a function: call tools as functions, never write a tool call as text. Continue from where it ends."
+
+// agyHistoryHeaderLen is the exact framing added by agyAgentMarkdown around a
+// non-empty History section.
+var agyHistoryHeaderLen = len("\n# Conversation so far\n\n") + len(agyHistoryNote) + len("\n\n\n")
+
+const (
+	agyHistoryElidedWithHead = "<user>\n[Earlier turns in this conversation were elided to fit the model's context budget. " +
+		"The first message above is the original request; everything between it and this point was omitted, " +
+		"including tool outputs from that span. Run a tool again if you need its output rather than guessing.]\n</user>\n"
+	agyHistoryElidedHeadless = "<user>\n[Earlier turns in this conversation were elided to fit the model's context budget, " +
+		"including the original request and earlier tool outputs. Continue from the remaining context below; " +
+		"run a tool again or ask the user rather than guessing at omitted details.]\n</user>\n"
+)
+
+// agyDefaultBaselineBytes is the default byte budget for a rebuilt agent.md
+// plus its eager tool schemas on modelID.
+func agyDefaultBaselineBytes(modelID string) int {
+	w := (Antigravity{}).ContextWindow(modelID)
+	if w <= 0 {
+		w = AntigravityContextWindow
+	}
+	return int(float64(w) * agyMaxBaselineRatio * agyBytesPerToken)
+}
 
 // agyResumeNudge restarts a turn a rebuilt child was in the middle of: agy
 // only runs on a user message.
@@ -76,11 +109,15 @@ func agyAgentPath(dir string) string {
 func agyWorkspace(dir string) string { return filepath.Join(dir, "workspace") }
 
 func writeAgyAgent(dir string, spec agyAgentSpec) error {
+	return writeAgyAgentMarkdown(dir, agyAgentMarkdown(spec))
+}
+
+func writeAgyAgentMarkdown(dir, md string) error {
 	path := agyAgentPath(dir)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("antigravity: agent dir: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(agyAgentMarkdown(spec)), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(md), 0o600); err != nil {
 		return fmt.Errorf("antigravity: write agent: %w", err)
 	}
 	return nil
@@ -143,6 +180,10 @@ func agyYAMLString(s string) string {
 // attached reaches the model as a file it reads with ask's read tool.
 type agyImageSaver func(*genai.Blob) string
 
+// agyResultFitter trims an oversized tool result to agy's per-result cap,
+// saving the full output under the private directory when available.
+type agyResultFitter func(tool, text string) string
+
 // agyUserText renders a user content as the text of one stdin message: its
 // text parts, and a pointer to each image saved as a file.
 func agyUserText(c *genai.Content, save agyImageSaver) string {
@@ -170,23 +211,164 @@ func agyUserText(c *genai.Content, save agyImageSaver) string {
 // instructions: every message in order, tool calls and results included.
 // Thoughts are dropped; images are saved as files and referenced by path.
 func agyTranscript(contents []*genai.Content, save agyImageSaver) string {
-	if len(contents) == 0 {
+	return agyTranscriptFit(contents, -1, save, nil)
+}
+
+type agyTranscriptEntry struct {
+	text     string
+	cutPoint bool
+}
+
+// agyTranscriptFit renders contents for a rebuilt agent body within maxBytes
+// (negative disables the cap). Oversized tool results pass through fit when
+// set, matching what agy sees on live MCP turns. When the rendered transcript
+// exceeds maxBytes, the oldest turns are dropped at valid cut points (never
+// starting the retained suffix on a bare tool result), preserving the original
+// request when it fits within half the budget.
+func agyTranscriptFit(contents []*genai.Content, maxBytes int, save agyImageSaver, fit agyResultFitter) string {
+	if len(contents) == 0 || maxBytes == 0 {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("<conversation>\n")
+	const (
+		convOpen  = "<conversation>\n"
+		convClose = "</conversation>"
+		wrapLen   = len(convOpen) + len(convClose)
+	)
+	entries := make([]agyTranscriptEntry, 0, len(contents))
+	total := wrapLen
 	for _, c := range contents {
 		if c == nil {
 			continue
 		}
+		var b strings.Builder
 		if isModelContent(c) {
 			agyTranscriptAssistant(&b, c)
+		} else {
+			agyTranscriptUser(&b, c, save, fit)
+		}
+		if b.Len() == 0 {
 			continue
 		}
-		agyTranscriptUser(&b, c, save)
+		s := b.String()
+		entries = append(entries, agyTranscriptEntry{
+			text:     s,
+			cutPoint: !hasFunctionResponses(c),
+		})
+		total += len(s)
 	}
-	b.WriteString("</conversation>")
+	if len(entries) == 0 {
+		return ""
+	}
+	if maxBytes < 0 || total <= maxBytes {
+		var b strings.Builder
+		b.Grow(total)
+		b.WriteString(convOpen)
+		for _, e := range entries {
+			b.WriteString(e.text)
+		}
+		b.WriteString(convClose)
+		return b.String()
+	}
+	if maxBytes <= wrapLen {
+		return ""
+	}
+
+	suffix := make([]int, len(entries)+1)
+	for i := len(entries) - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + len(entries[i].text)
+	}
+
+	findStart := func(rem int, requireCutPoint bool) int {
+		for i := 1; i < len(entries); i++ {
+			if requireCutPoint && !entries[i].cutPoint {
+				continue
+			}
+			if suffix[i] <= rem {
+				return i
+			}
+		}
+		return -1
+	}
+
+	if len(entries) > 1 {
+		availWithHead := maxBytes - wrapLen - len(agyHistoryElidedWithHead)
+		if availWithHead > 0 && len(entries[0].text) <= availWithHead/2 {
+			rem := availWithHead - len(entries[0].text)
+			start := findStart(rem, true)
+			if start < 0 {
+				start = findStart(rem, false)
+			}
+			if start > 0 {
+				var b strings.Builder
+				b.Grow(maxBytes)
+				b.WriteString(convOpen)
+				b.WriteString(entries[0].text)
+				b.WriteString(agyHistoryElidedWithHead)
+				for _, e := range entries[start:] {
+					b.WriteString(e.text)
+				}
+				b.WriteString(convClose)
+				return b.String()
+			}
+		}
+	}
+
+	rem := maxBytes - wrapLen - len(agyHistoryElidedHeadless)
+	if rem <= 0 {
+		return ""
+	}
+	start := findStart(rem, true)
+	if start < 0 {
+		start = findStart(rem, false)
+	}
+	if start > 0 {
+		var b strings.Builder
+		b.Grow(maxBytes)
+		b.WriteString(convOpen)
+		b.WriteString(agyHistoryElidedHeadless)
+		for _, e := range entries[start:] {
+			b.WriteString(e.text)
+		}
+		b.WriteString(convClose)
+		return b.String()
+	}
+
+	if rem <= 64 {
+		return ""
+	}
+	tail := agyTrimTail(entries[len(entries)-1].text, rem)
+	if tail == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(wrapLen + len(agyHistoryElidedHeadless) + len(tail))
+	b.WriteString(convOpen)
+	b.WriteString(agyHistoryElidedHeadless)
+	b.WriteString(tail)
+	b.WriteString(convClose)
 	return b.String()
+}
+
+// agyTrimTail returns the longest valid UTF-8 suffix of s within limit bytes,
+// advancing to a line boundary in the first half when one exists.
+func agyTrimTail(s string, limit int) string {
+	if limit <= 1 {
+		return ""
+	}
+	if len(s) <= limit {
+		return s
+	}
+	start := len(s) - limit
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	if i := strings.IndexByte(s[start:], '\n'); i >= 0 && i < (len(s)-start)/2 {
+		start += i + 1
+	}
+	if start >= len(s) {
+		return ""
+	}
+	return s[start:]
 }
 
 func agyTranscriptAssistant(b *strings.Builder, c *genai.Content) {
@@ -211,7 +393,7 @@ func agyTranscriptAssistant(b *strings.Builder, c *genai.Content) {
 	b.WriteString("\n</assistant>\n")
 }
 
-func agyTranscriptUser(b *strings.Builder, c *genai.Content, save agyImageSaver) {
+func agyTranscriptUser(b *strings.Builder, c *genai.Content, save agyImageSaver, fit agyResultFitter) {
 	var text []string
 	for _, p := range c.Parts {
 		if p == nil {
@@ -222,6 +404,8 @@ func agyTranscriptUser(b *strings.Builder, c *genai.Content, save agyImageSaver)
 			out, isErr := cliToolResultText(p.FunctionResponse.Response)
 			if out == "" {
 				out = "(no output)"
+			} else if fit != nil {
+				out = fit(p.FunctionResponse.Name, out)
 			}
 			attr := ""
 			if isErr {

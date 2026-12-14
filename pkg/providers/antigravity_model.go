@@ -42,6 +42,26 @@ var agyNativeTools = map[string]bool{
 // history instead of continuing the current one.
 var errAgyRebuild = errors.New("antigravity: rebuild the conversation")
 
+const (
+	// agyMaxBudgetRetries bounds how many times GenerateContent halves a
+	// rebuilt history budget after agy reports maxMessageTokens must be
+	// positive. Twelve halvings take a 1.5 MB history past agyMinHistoryBytes
+	// down to zero.
+	agyMaxBudgetRetries = 12
+	// agyMinHistoryBytes is the smallest non-zero history budget worth
+	// retrying before dropping history altogether.
+	agyMinHistoryBytes = 2048
+)
+
+// agySendInfo records whether send rebuilt the conversation and how large the
+// resulting agent.md baseline and history were, so a maxMessageTokens failure
+// knows how to shrink the budget for a retry.
+type agySendInfo struct {
+	rebuilt       bool
+	baselineBytes int
+	historyBytes  int
+}
+
 // antigravityModel is the ADK model.LLM backed by one `agy` child at a time,
 // run in lock-step with ADK's function-call loop. Each GenerateContent hands
 // the child what ADK added since the last call — the results of the tool
@@ -68,6 +88,14 @@ type antigravityModel struct {
 	// lists every one its children started, for Close to delete.
 	conversation string
 	created      []string
+	// convReady is set once the current conversation has produced a response
+	// or tool call. A conversation that fails before becoming ready is dropped
+	// so the next turn rebuilds instead of resuming a broken agent.md.
+	convReady bool
+	// maxBaselineBytes caps agent.md plus eager tool schema bytes on rebuild.
+	// Zero uses agyDefaultBaselineBytes(modelID); a maxMessageTokens failure
+	// lowers it for the rest of the session.
+	maxBaselineBytes int
 	// toolsKey is the tool set the conversation's agent declares eager;
 	// serverKey the one the MCP server serves.
 	toolsKey  string
@@ -77,8 +105,10 @@ type antigravityModel struct {
 	// one the running child started with.
 	effort      string
 	childEffort string
-	// results numbers the oversized tool results saved under dir.
-	results int
+	// results numbers the oversized tool results saved under dir; savedResults
+	// deduplicates them across live calls and rebuilds.
+	results      int
+	savedResults map[[32]byte]string
 	// consumed marks the last request content the child has been sent.
 	consumed ccMark
 	// pending maps a yielded FunctionCall id to the call agy is blocked on.
@@ -145,24 +175,61 @@ func (m *antigravityModel) CloseTurn() {
 
 func (m *antigravityModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		if err := m.send(req); err != nil {
-			yield(nil, err)
-			return
+		for attempt := range agyMaxBudgetRetries + 1 {
+			if ctx.Err() != nil {
+				yield(nil, ctx.Err())
+				return
+			}
+			info, err := m.send(req)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			budgetErr := m.readStep(ctx, stream, yield)
+			if budgetErr == nil {
+				return
+			}
+			if attempt == agyMaxBudgetRetries || !m.shrinkBaselineBudget(info) {
+				yield(nil, budgetErr)
+				return
+			}
 		}
-		m.readStep(ctx, stream, yield)
 	}
+}
+
+// shrinkBaselineBudget lowers the rebuild baseline cap after agy rejects a
+// conversation with maxMessageTokens must be positive, returning false when
+// there is no history left to trim.
+func (m *antigravityModel) shrinkBaselineBudget(info agySendInfo) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !info.rebuilt {
+		m.rebase = true
+		return true
+	}
+	if info.historyBytes <= 0 {
+		return false
+	}
+	overhead := info.baselineBytes - info.historyBytes
+	nextHistory := info.historyBytes / 2
+	if nextHistory < agyMinHistoryBytes {
+		nextHistory = 0
+	}
+	m.maxBaselineBytes = overhead + nextHistory
+	m.rebase = true
+	return true
 }
 
 // send hands the child what this call adds, continuing the conversation when
 // it can and rebuilding it otherwise.
-func (m *antigravityModel) send(req *model.LLMRequest) error {
+func (m *antigravityModel) send(req *model.LLMRequest) (agySendInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
-		return errors.New("antigravity: the model is closed")
+		return agySendInfo{}, errors.New("antigravity: the model is closed")
 	}
 	if err := m.ensureLocked(); err != nil {
-		return err
+		return agySendInfo{}, err
 	}
 	m.effort = agyEffortFlag(m.modelID, reqEffort(req))
 	tools := ccToolsFromRequest(reqTools(req))
@@ -175,7 +242,7 @@ func (m *antigravityModel) send(req *model.LLMRequest) error {
 		if start, ok := m.anchorLocked(req.Contents); ok {
 			err := m.continueLocked(req.Contents, start)
 			if !errors.Is(err, errAgyRebuild) {
-				return err
+				return agySendInfo{}, err
 			}
 		}
 	}
@@ -326,15 +393,9 @@ func agyToolImageContent(c *genai.Content) bool {
 // rebuildLocked replaces the conversation with a new one whose agent carries
 // req's history as text, and starts its turn: the request's newest user
 // message, or agyResumeNudge when the history ends mid-turn.
-func (m *antigravityModel) rebuildLocked(req *model.LLMRequest, tools []ccTool, key string) error {
-	m.stopChildLocked()
-	if old := m.conversation; old != "" {
-		AntigravityDeleteConversation(m.binary, old)
-		m.created = slices.DeleteFunc(m.created, func(id string) bool { return id == old })
-		m.conversation = ""
-	}
+func (m *antigravityModel) rebuildLocked(req *model.LLMRequest, tools []ccTool, key string) (agySendInfo, error) {
+	m.dropConversationLocked()
 	seed, input := ccSplitSeed(req.Contents)
-	history := agyTranscript(seed, m.saveImageLocked)
 	text := agyUserText(input, m.saveImageLocked)
 	current := ""
 	if len(text) > agyMaxUserMessage {
@@ -345,27 +406,50 @@ func (m *antigravityModel) rebuildLocked(req *model.LLMRequest, tools []ccTool, 
 	}
 	spec := agyAgentSpec{
 		Prompt:  reqSystemPrompt(req),
-		History: history,
 		Current: current,
 		MCPURL:  m.mcp.url,
 		Token:   m.mcp.token,
 		Tools:   agyToolNames(tools),
 	}
-	if err := writeAgyAgent(m.dir, spec); err != nil {
-		return err
+	baselineBudget := m.maxBaselineBytes
+	if baselineBudget <= 0 {
+		baselineBudget = agyDefaultBaselineBytes(m.modelID)
+	}
+	overhead := len(agyAgentMarkdown(spec)) + len(key) + agyHistoryHeaderLen
+	historyBudget := max(baselineBudget-overhead, 0)
+	spec.History = agyTranscriptFit(seed, historyBudget, m.saveImageLocked, m.fitResultLocked)
+	md := agyAgentMarkdown(spec)
+	if err := writeAgyAgentMarkdown(m.dir, md); err != nil {
+		return agySendInfo{}, err
 	}
 	m.toolsKey = key
 	if err := m.spawnLocked(""); err != nil {
-		return err
+		return agySendInfo{}, err
 	}
 	m.inTurn = true
 	if err := m.conn.writeUser(text); err != nil {
-		return err
+		return agySendInfo{}, err
 	}
 	if n := len(req.Contents); n > 0 {
 		m.consumed = ccMarkAt(req.Contents, n-1)
 	}
-	return nil
+	return agySendInfo{
+		rebuilt:       true,
+		baselineBytes: len(md) + len(key),
+		historyBytes:  len(spec.History),
+	}, nil
+}
+
+// dropConversationLocked stops the running child and deletes the active
+// conversation so the next request rebuilds from scratch.
+func (m *antigravityModel) dropConversationLocked() {
+	m.stopChildLocked()
+	if old := m.conversation; old != "" {
+		AntigravityDeleteConversation(m.binary, old)
+		m.created = slices.DeleteFunc(m.created, func(id string) bool { return id == old })
+		m.conversation = ""
+	}
+	m.convReady = false
 }
 
 // spawnLocked starts a child on the agent in the private workspace, resuming
@@ -452,8 +536,11 @@ func (m *antigravityModel) saveImageLocked(b *genai.Blob) string {
 }
 
 // readStep reads the child until it calls ask's tools or ends its turn,
-// yielding text deltas as they stream when ADK asked for streaming.
-func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func(*model.LLMResponse, error) bool) {
+// yielding text deltas as they stream when ADK asked for streaming. It returns
+// a non-nil error only when agy rejected the turn with maxMessageTokens before
+// any output was yielded, signalling GenerateContent to shrink the rebuilt
+// baseline budget and retry.
+func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func(*model.LLMResponse, error) bool) error {
 	m.mu.Lock()
 	conn := m.conn
 	var calls chan *agyCall
@@ -463,34 +550,37 @@ func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func
 	m.mu.Unlock()
 	if conn == nil {
 		yield(nil, errAgyExited)
-		return
+		return nil
 	}
 
 	var text strings.Builder
 	var step agyStep
 	var got []*genai.FunctionCall
 	reported := 0
+	yielded := false
 	var settle <-chan time.Time
 
 	final := func(t string) *model.LLMResponse { return m.finalResponse(t, got, &step) }
 
 	for {
 		if len(got) > 0 && reported >= len(got) {
+			m.markConvReady(conn)
 			yield(final(text.String()), nil)
-			return
+			return nil
 		}
 		select {
 		case <-ctx.Done():
 			m.interrupt()
 			yield(nil, ctx.Err())
-			return
+			return nil
 		case <-conn.signIn:
 			m.stopConn(conn)
 			yield(nil, errAgySignIn)
-			return
+			return nil
 		case <-settle:
+			m.markConvReady(conn)
 			yield(final(text.String()), nil)
-			return
+			return nil
 		case call := <-calls:
 			m.mu.Lock()
 			m.pending[call.id] = call
@@ -503,8 +593,9 @@ func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func
 			if !ok {
 				m.connExited(conn)
 				if len(got) > 0 {
+					m.markConvReady(conn)
 					yield(final(text.String()), nil)
-					return
+					return nil
 				}
 				select {
 				case <-conn.signIn:
@@ -512,7 +603,7 @@ func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func
 				default:
 					yield(nil, agyExitError(conn))
 				}
-				return
+				return nil
 			}
 			m.observeConversation(ev)
 			switch ev.Event {
@@ -525,8 +616,11 @@ func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func
 				case agStepAgentResponse:
 					if su.TextDelta != "" {
 						text.WriteString(su.TextDelta)
-						if stream && !yield(partialResponse(su.TextDelta, ""), nil) {
-							return
+						if stream {
+							yielded = true
+							if !yield(partialResponse(su.TextDelta, ""), nil) {
+								return nil
+							}
 						}
 					}
 					if su.State == agStateDone && su.Usage != nil {
@@ -537,7 +631,7 @@ func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func
 					if err != nil {
 						m.stopConn(conn)
 						yield(nil, err)
-						return
+						return nil
 					}
 					if own && su.State == agStateActive {
 						reported++
@@ -554,15 +648,24 @@ func (m *antigravityModel) readStep(ctx context.Context, stream bool, yield func
 					continue
 				}
 				if r.Status != agStatusSuccess {
-					yield(nil, agyResultError(r))
-					return
+					isBudget := isAgyContextBudgetError(r.Error)
+					if isBudget || !m.isConvReady(conn) {
+						m.dropConversation(conn)
+					}
+					resErr := agyResultError(r)
+					if isBudget && !yielded {
+						return resErr
+					}
+					yield(nil, resErr)
+					return nil
 				}
+				m.markConvReady(conn)
 				t := text.String()
 				if t == "" {
 					t = r.Response
 				}
 				yield(final(t), nil)
-				return
+				return nil
 			}
 		}
 	}
@@ -664,6 +767,32 @@ func (m *antigravityModel) stopConn(conn *agyConn) {
 	if m.conn == conn {
 		m.stopChildLocked()
 	}
+}
+
+func (m *antigravityModel) markConvReady(conn *agyConn) {
+	m.mu.Lock()
+	if m.conn == conn {
+		m.convReady = true
+	}
+	m.mu.Unlock()
+}
+
+func (m *antigravityModel) isConvReady(conn *agyConn) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conn == conn && m.convReady
+}
+
+func (m *antigravityModel) dropConversation(conn *agyConn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.conn == conn {
+		m.dropConversationLocked()
+	}
+}
+
+func isAgyContextBudgetError(msg string) bool {
+	return strings.Contains(msg, "maxMessageTokens must be positive")
 }
 
 func agyExitError(conn *agyConn) error {
@@ -780,18 +909,31 @@ func (Antigravity) ToolOutputLimit() int { return AntigravityToolOutputLimit }
 
 // fitResultLocked returns text as agy may pass it whole: text itself when it
 // fits, else its head and tail around a note naming the cut lines and the
-// file under the private directory that holds all of them.
+// file under the private directory that holds all of them. Identical oversized
+// results reuse the same saved file across live calls and rebuilds.
 func (m *antigravityModel) fitResultLocked(tool, text string) string {
 	if len(text) <= agyMaxResultBytes {
 		return text
 	}
 	path := ""
 	if m.dir != "" {
-		dir := filepath.Join(m.dir, "results")
-		m.results++
-		p := filepath.Join(dir, fmt.Sprintf("%d-%s.txt", m.results, agyFileName(tool)))
-		if err := os.MkdirAll(dir, 0o700); err == nil && os.WriteFile(p, []byte(text), 0o600) == nil {
-			path = p
+		sum := sha256.Sum256([]byte(tool + "\x00" + text))
+		if p, ok := m.savedResults[sum]; ok {
+			if _, err := os.Stat(p); err == nil {
+				path = p
+			}
+		}
+		if path == "" {
+			dir := filepath.Join(m.dir, "results")
+			m.results++
+			p := filepath.Join(dir, fmt.Sprintf("%d-%s.txt", m.results, agyFileName(tool)))
+			if err := os.MkdirAll(dir, 0o700); err == nil && os.WriteFile(p, []byte(text), 0o600) == nil {
+				path = p
+				if m.savedResults == nil {
+					m.savedResults = map[[32]byte]string{}
+				}
+				m.savedResults[sum] = p
+			}
 		}
 	}
 	return agyCutResult(text, path)
