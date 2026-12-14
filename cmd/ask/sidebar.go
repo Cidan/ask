@@ -8,10 +8,10 @@ package main
 // plus attention badges so the user can see at a glance when a
 // background tab needs input or finished.
 //
-// When any tab runs the claude-code provider, a usage footer pins to the
-// bottom of the column (claude_usage.go): the account's 5-hour / weekly /
-// Opus / Sonnet limit percentages. Its rows are reserved out of the card
-// count via sidebarUsageFooterHeight so cards never draw over it.
+// When the active tab runs a PlanUsageProvider (Claude Code or Antigravity),
+// a usage footer pins to the bottom of the column (plan_usage.go): the
+// account's quota percentages and reset countdowns. Its rows are reserved out
+// of the card count via sidebarUsageFooterHeight so cards never draw over it.
 //
 // Geometry: the sidebar claims ~1/5 of the terminal (clamped to
 // [sidebarMinWidth, sidebarMaxWidth]). The active tab's body is laid
@@ -335,7 +335,7 @@ func (a app) renderSidebar() string {
 		lines = append(lines, a.sidebarCardLines(i, inner)...)
 	}
 
-	// The watcher block and the Claude usage limits pin to the bottom of
+	// The watcher block and the plan usage footer pin to the bottom of
 	// the column: pad the cards up to their reserved rows, then append them.
 	footer := append(a.sidebarWatcherFooterLines(inner), a.sidebarUsageFooterLines(inner)...)
 	bodyRows := a.height - len(footer)

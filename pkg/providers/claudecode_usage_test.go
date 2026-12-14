@@ -209,3 +209,107 @@ func TestDefaultClaudeUsageToken_ReadsCredentialsFile(t *testing.T) {
 		t.Fatalf("defaultClaudeUsageToken = %q, %v; want file-token", got, err)
 	}
 }
+
+func TestClaudeCodePlanUsage_AdaptsWindowsAndBudget(t *testing.T) {
+	resetClaudeUsageCache()
+	t.Cleanup(resetClaudeUsageCache)
+
+	prevTok, prevFetch := claudeUsageTokenFn, claudeUsageFetchFn
+	t.Cleanup(func() { claudeUsageTokenFn, claudeUsageFetchFn = prevTok, prevFetch })
+
+	claudeUsageTokenFn = func() (string, error) { return "tok", nil }
+	claudeUsageFetchFn = func(context.Context, string) ([]byte, error) {
+		return []byte(sampleUsageJSON), nil
+	}
+
+	if _, err := ClaudeCodeUsage(context.Background()); err != nil {
+		t.Fatalf("ClaudeCodeUsage: %v", err)
+	}
+	pu, ok := CachedPlanUsage(ClaudeCodeProviderID)
+	if !ok {
+		t.Fatal("CachedPlanUsage(claude-code) returned false")
+	}
+	if len(pu.Groups) != 1 || pu.Groups[0].Kind != "" {
+		t.Fatalf("groups = %+v, want single unnamed group", pu.Groups)
+	}
+	wantWindows := []string{"5h", "weekly", "sonnet"}
+	if len(pu.Groups[0].Buckets) != len(wantWindows) {
+		t.Fatalf("buckets = %+v, want %v", pu.Groups[0].Buckets, wantWindows)
+	}
+	for i, w := range wantWindows {
+		if pu.Groups[0].Buckets[i].Window != w {
+			t.Errorf("bucket[%d].Window = %q, want %q", i, pu.Groups[0].Buckets[i].Window, w)
+		}
+	}
+	if pu.Budget == nil || pu.Budget.Used != 12.5 || pu.Budget.Limit != 100 {
+		t.Errorf("budget = %+v, want 12.5/100", pu.Budget)
+	}
+
+	// Window dollars take precedence over extra-usage credits.
+	ent := ClaudeUsageToPlanUsage(ClaudeUsage{
+		FiveHour: &ClaudeUsageWindow{
+			Utilization: 42, HasDollars: true, UsedDollars: 18.5, LimitDollars: 100,
+		},
+		Extra: ClaudeExtraUsage{IsEnabled: true, HasLimit: true, UsedCredits: 1, MonthlyLimit: 5},
+	})
+	if ent.Budget == nil || ent.Budget.Used != 18.5 || ent.Budget.Limit != 100 {
+		t.Errorf("enterprise budget = %+v, want 18.5/100", ent.Budget)
+	}
+}
+
+func TestClaudeCodeUsage_CachedReadDoesNotBlockDuringFetch(t *testing.T) {
+	resetClaudeUsageCache()
+	t.Cleanup(resetClaudeUsageCache)
+
+	prevTok, prevFetch := claudeUsageTokenFn, claudeUsageFetchFn
+	t.Cleanup(func() { claudeUsageTokenFn, claudeUsageFetchFn = prevTok, prevFetch })
+
+	claudeUsageTokenFn = func() (string, error) { return "tok", nil }
+	claudeUsageFetchFn = func(context.Context, string) ([]byte, error) {
+		return []byte(sampleUsageJSON), nil
+	}
+	if _, err := ClaudeCodeUsage(context.Background()); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	claudeUsageCache.mu.Lock()
+	claudeUsageCache.fetchedAt = time.Now().Add(-2 * claudeUsageTTL)
+	claudeUsageCache.mu.Unlock()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	claudeUsageFetchFn = func(context.Context, string) ([]byte, error) {
+		close(started)
+		<-release
+		return []byte(sampleUsageJSON), nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ClaudeCodeUsage(context.Background())
+		done <- err
+	}()
+
+	<-started
+
+	readDone := make(chan bool, 1)
+	go func() {
+		_, ok := CachedClaudeUsage()
+		readDone <- ok
+	}()
+
+	select {
+	case ok := <-readDone:
+		if !ok {
+			t.Error("CachedClaudeUsage returned false while refresh was in flight")
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("CachedClaudeUsage blocked on in-flight fetch")
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("ClaudeCodeUsage: %v", err)
+	}
+}

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Cidan/ask/pkg/config"
 )
 
 // Claude Code subscription usage limits are not exposed by the headless
@@ -91,11 +93,13 @@ type ClaudeUsage struct {
 	FetchedAt      time.Time
 }
 
-// claudeUsageCacheT holds the single account-global snapshot. Usage is not
-// per-tab, so one cache serves every claude-code tab and one network call
-// covers them all within the TTL.
+// claudeUsageCacheT caches the single account-global snapshot. fetchMu
+// serializes network refreshes while mu protects snapshot reads and updates so
+// CachedClaudeUsage never blocks on an in-flight HTTP request.
 type claudeUsageCacheT struct {
-	mu        sync.Mutex
+	fetchMu sync.Mutex
+
+	mu        sync.RWMutex
 	snap      *ClaudeUsage
 	ok        bool
 	lastErr   error
@@ -114,49 +118,69 @@ var (
 var claudeUsageHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
 // ClaudeCodeUsage returns the current usage snapshot, refreshing from the
-// network when the cached one is stale. Concurrent callers serialize on the
-// cache mutex, so a burst of tabs refreshing at once produces one network
-// call. On any failure the last good snapshot is returned alongside the error
-// (the caller keeps showing it); with no snapshot yet, a zero value + error.
+// network when the cached one is stale. Concurrent callers serialize on
+// fetchMu, so a burst of tabs refreshing at once produces one network call. On
+// any failure the last good snapshot is returned alongside the error; with no
+// snapshot yet, a zero value + error.
 func ClaudeCodeUsage(ctx context.Context) (ClaudeUsage, error) {
-	claudeUsageCache.mu.Lock()
-	defer claudeUsageCache.mu.Unlock()
+	if u, err, fresh := claudeUsageCache.freshSnapshot(); fresh {
+		return u, err
+	}
 
-	if !claudeUsageCache.fetchedAt.IsZero() {
-		ttl := claudeUsageTTL
-		if claudeUsageCache.lastErr != nil {
-			ttl = claudeUsageErrTTL
-		}
-		if time.Since(claudeUsageCache.fetchedAt) < ttl {
-			return claudeUsageCache.snapshotLocked()
-		}
+	claudeUsageCache.fetchMu.Lock()
+	defer claudeUsageCache.fetchMu.Unlock()
+
+	if u, err, fresh := claudeUsageCache.freshSnapshot(); fresh {
+		return u, err
 	}
 
 	token, err := claudeUsageTokenFn()
+	var parsed ClaudeUsage
 	if err == nil {
 		var body []byte
 		body, err = claudeUsageFetchFn(ctx, token)
 		if err == nil {
-			var u ClaudeUsage
-			u, err = parseClaudeUsage(body)
-			if err == nil {
-				u.FetchedAt = time.Now()
-				claudeUsageCache.snap = &u
-				claudeUsageCache.ok = true
-				claudeUsageCache.lastErr = nil
-				claudeUsageCache.fetchedAt = u.FetchedAt
-				return u, nil
-			}
+			parsed, err = parseClaudeUsage(body)
 		}
 	}
 
+	now := time.Now()
+	claudeUsageCache.mu.Lock()
+	defer claudeUsageCache.mu.Unlock()
+
+	if err == nil {
+		parsed.FetchedAt = now
+		claudeUsageCache.snap = &parsed
+		claudeUsageCache.ok = true
+		claudeUsageCache.lastErr = nil
+		claudeUsageCache.fetchedAt = now
+		return parsed, nil
+	}
+
 	claudeUsageCache.lastErr = err
-	claudeUsageCache.fetchedAt = time.Now()
+	claudeUsageCache.fetchedAt = now
 	return claudeUsageCache.snapshotLocked()
 }
 
+func (c *claudeUsageCacheT) freshSnapshot() (ClaudeUsage, error, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.fetchedAt.IsZero() {
+		return ClaudeUsage{}, nil, false
+	}
+	ttl := claudeUsageTTL
+	if c.lastErr != nil {
+		ttl = claudeUsageErrTTL
+	}
+	if time.Since(c.fetchedAt) >= ttl {
+		return ClaudeUsage{}, nil, false
+	}
+	u, err := c.snapshotLocked()
+	return u, err, true
+}
+
 // snapshotLocked returns the cached snapshot (or a zero value) with the last
-// error. Caller holds the mutex.
+// error. Caller holds mu (read or write).
 func (c *claudeUsageCacheT) snapshotLocked() (ClaudeUsage, error) {
 	if c.ok && c.snap != nil {
 		return *c.snap, c.lastErr
@@ -165,17 +189,74 @@ func (c *claudeUsageCacheT) snapshotLocked() (ClaudeUsage, error) {
 }
 
 // CachedClaudeUsage returns the last fetched snapshot without touching the
-// network. ok is false until a fetch has succeeded at least once. This is the
-// render-path accessor: the TUI reads it every frame while a background
-// refresh keeps it current.
+// network or blocking on an in-flight refresh. ok is false until a fetch has
+// succeeded at least once.
 func CachedClaudeUsage() (ClaudeUsage, bool) {
-	claudeUsageCache.mu.Lock()
-	defer claudeUsageCache.mu.Unlock()
+	claudeUsageCache.mu.RLock()
+	defer claudeUsageCache.mu.RUnlock()
 	if !claudeUsageCache.ok || claudeUsageCache.snap == nil {
 		return ClaudeUsage{}, false
 	}
 	return *claudeUsageCache.snap, true
 }
+
+func (ClaudeCode) RefreshPlanUsage(ctx context.Context, _ config.ProviderConfig) error {
+	_, err := ClaudeCodeUsage(ctx)
+	return err
+}
+
+func (ClaudeCode) CachedPlanUsage() (PlanUsage, bool) {
+	u, ok := CachedClaudeUsage()
+	if !ok {
+		return PlanUsage{}, false
+	}
+	p := ClaudeUsageToPlanUsage(u)
+	if p.Empty() {
+		return PlanUsage{}, false
+	}
+	return p, true
+}
+
+// ClaudeUsageToPlanUsage converts a ClaudeUsage snapshot to the provider-neutral
+// PlanUsage shape.
+func ClaudeUsageToPlanUsage(u ClaudeUsage) PlanUsage {
+	var buckets []PlanUsageBucket
+	appendWindow := func(id, window string, w *ClaudeUsageWindow) {
+		if w == nil {
+			return
+		}
+		buckets = append(buckets, PlanUsageBucket{
+			ID:          id,
+			Window:      window,
+			Utilization: w.Utilization,
+			ResetsAt:    w.ResetsAt,
+		})
+	}
+	appendWindow("five_hour", "5h", u.FiveHour)
+	appendWindow("seven_day", "weekly", u.SevenDay)
+	appendWindow("seven_day_opus", "opus", u.SevenDayOpus)
+	appendWindow("seven_day_sonnet", "sonnet", u.SevenDaySonnet)
+
+	var groups []PlanUsageGroup
+	if len(buckets) > 0 {
+		groups = []PlanUsageGroup{{Buckets: buckets}}
+	}
+
+	var budget *PlanUsageBudget
+	if w := u.FiveHour; w != nil && w.HasDollars && w.LimitDollars > 0 {
+		budget = &PlanUsageBudget{Used: w.UsedDollars, Limit: w.LimitDollars}
+	} else if u.Extra.IsEnabled && u.Extra.HasLimit {
+		budget = &PlanUsageBudget{Used: u.Extra.UsedCredits, Limit: u.Extra.MonthlyLimit}
+	}
+
+	return PlanUsage{
+		Groups:    groups,
+		Budget:    budget,
+		FetchedAt: u.FetchedAt,
+	}
+}
+
+var _ PlanUsageProvider = ClaudeCode{}
 
 // claudeUsageWire mirrors the endpoint's JSON. Unknown buckets
 // (seven_day_oauth_apps, seven_day_cowork, …) are ignored by the decoder.

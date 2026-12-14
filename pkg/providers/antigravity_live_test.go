@@ -190,6 +190,23 @@ func TestAntigravityLive_ListModels(t *testing.T) {
 	t.Logf("%d models: %v", len(ids), ids)
 }
 
+func TestAntigravityLive_PlanUsage(t *testing.T) {
+	agyLive(t)
+	resetAntigravityUsageCache()
+	t.Cleanup(resetAntigravityUsageCache)
+	err := Antigravity{}.RefreshPlanUsage(context.Background(), config.ProviderConfig{})
+	if err != nil {
+		t.Fatalf("RefreshPlanUsage: %v", err)
+	}
+	u, ok := CachedPlanUsage(AntigravityProviderID)
+	if !ok || len(u.Groups) == 0 {
+		t.Fatalf("CachedPlanUsage = %+v, %v; want populated groups", u, ok)
+	}
+	for _, g := range u.Groups {
+		t.Logf("group kind=%q name=%q buckets=%+v", g.Kind, g.Name, g.Buckets)
+	}
+}
+
 // agyLiveRedPNG is a 32x32 solid red PNG.
 func agyLiveRedPNG(t *testing.T) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
