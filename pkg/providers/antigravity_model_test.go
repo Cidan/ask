@@ -916,7 +916,7 @@ func TestAntigravityModel_CloseRefusesHeldCalls(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close left a call hanging")
 	}
-	if err := m.send(agyRequest("s", nil, userContent("again"))); err == nil {
+	if _, err := m.send(agyRequest("s", nil, userContent("again"))); err == nil {
 		t.Fatal("a closed model must refuse new work")
 	}
 }
@@ -1016,5 +1016,213 @@ func TestAntigravityModel_AgyFailuresAreFinal(t *testing.T) {
 		if !errors.As(agyResultError(r), &declared) || declared.Transient() {
 			t.Errorf("agyResultError(%+v) must not be transient", r)
 		}
+	}
+}
+
+// TestAntigravityModel_RebuildFitsResultsAndCapsHistory proves that rebuilding
+// a conversation from a large transcript cuts oversized tool results into
+// deduplicated files under the private dir and caps agent.md + tool schemas to
+// the model's baseline byte budget so agy retains positive maxMessageTokens.
+func TestAntigravityModel_RebuildFitsResultsAndCapsHistory(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.text("ok")
+		c.result("ok")
+	})
+	m := newAntigravityModel("agy", "claude-opus-5-5", nil)
+	t.Cleanup(func() { _ = m.Close() })
+
+	var bigOut strings.Builder
+	for i := 1; i <= 1500; i++ {
+		fmt.Fprintf(&bigOut, "%6d\tbig result line %d\n", i, i)
+	}
+	fcBig := &genai.FunctionCall{ID: "fc-big", Name: "read", Args: map[string]any{"path": "big.go"}}
+	contents := []*genai.Content{userContent("original prompt")}
+	// Fill history well past claude-opus-5-5's 300 KB baseline budget.
+	for i := range 60 {
+		fc := &genai.FunctionCall{ID: fmt.Sprintf("fc-%d", i), Name: "bash", Args: map[string]any{"command": fmt.Sprintf("step %d", i)}}
+		contents = append(contents,
+			agyModelCall(fc),
+			agyCallResponse(fc, map[string]any{"output": fmt.Sprintf("step-%d: %s", i, strings.Repeat("a", 8000))}),
+			agyModelText(fmt.Sprintf("finished step %d", i)),
+		)
+	}
+	contents = append(contents,
+		agyModelCall(fcBig),
+		agyCallResponse(fcBig, map[string]any{"content": bigOut.String()}),
+		agyModelText("reviewed big.go"),
+		userContent("continue"),
+	)
+
+	req := agyRequest("system prompt", readTool(), contents...)
+	if out := runAgyStep(t, m, req, false); out.err != nil || out.text != "ok" {
+		t.Fatalf("rebuild step = %+v", out)
+	}
+	c0 := f.child(0)
+	limit := agyDefaultBaselineBytes("claude-opus-5-5")
+	if got := len(c0.agent) + len(agyToolsKey(ccToolsFromRequest(reqTools(req)))); got > limit {
+		t.Fatalf("rebuilt baseline = %d bytes, exceeds model budget %d", got, limit)
+	}
+	if !strings.Contains(c0.agent, "original prompt") || !strings.Contains(c0.agent, "reviewed big.go") || !strings.Contains(c0.agent, agyHistoryElidedWithHead) {
+		t.Fatal("rebuilt agent must retain original prompt, elision notice, and newest turns")
+	}
+	saved := regexp.MustCompile(`saved at (\S+): read those lines`).FindStringSubmatch(c0.agent)
+	if saved == nil {
+		t.Fatal("oversized historical tool result must be cut and saved to a file")
+	}
+	data, err := os.ReadFile(saved[1])
+	if err != nil || string(data) != bigOut.String() {
+		t.Fatalf("saved historical tool result mismatch: len=%d err=%v", len(data), err)
+	}
+
+	// A second rebuild with the same oversized result reuses the saved file.
+	m.RebaseHistory()
+	if out := runAgyStep(t, m, req, false); out.err != nil {
+		t.Fatalf("second rebuild = %+v", out)
+	}
+	saved2 := regexp.MustCompile(`saved at (\S+): read those lines`).FindStringSubmatch(f.child(1).agent)
+	if saved2 == nil || saved2[1] != saved[1] {
+		t.Fatalf("second rebuild saved %v, want reused %s", saved2, saved[1])
+	}
+}
+
+// TestAntigravityModel_RetriesOnMaxMessageTokensAndRemembersCap proves that if
+// agy has a tighter server-side maxTokens than ask's catalog assumes and fails
+// with maxMessageTokens must be positive, ask deletes the poisoned
+// conversation, halves the rebuilt history budget until it fits, and remembers
+// the tighter ceiling for later rebuilds.
+func TestAntigravityModel_RetriesOnMaxMessageTokensAndRemembersCap(t *testing.T) {
+	const hiddenLimit = 12_000
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		if len(c.agent) > hiddenLimit {
+			c.failed("agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0")
+			return
+		}
+		c.text("ok")
+		c.result("ok")
+	})
+	m := newTestAgyModel(t)
+
+	contents := []*genai.Content{userContent("start")}
+	for i := range 20 {
+		contents = append(contents,
+			agyModelText(fmt.Sprintf("reply %d %s", i, strings.Repeat("r", 1500))),
+			userContent(fmt.Sprintf("follow %d %s", i, strings.Repeat("u", 1500))),
+		)
+	}
+	contents = append(contents, userContent("final question"))
+
+	req := agyRequest("sys", readTool(), contents...)
+	if out := runAgyStep(t, m, req, false); out.err != nil || out.text != "ok" {
+		t.Fatalf("first step after budget retries = %+v", out)
+	}
+	firstCount := f.started()
+	if firstCount < 2 {
+		t.Fatalf("started %d children, expected retries to shrink past hidden limit", firstCount)
+	}
+	win := f.child(firstCount - 1)
+	if len(win.agent) > hiddenLimit {
+		t.Fatalf("winning agent = %d bytes, exceeds hidden limit %d", len(win.agent), hiddenLimit)
+	}
+	if !strings.Contains(win.agent, "follow 19") {
+		t.Fatal("winning agent must keep the newest history turns")
+	}
+	// Every failed attempt's poisoned conversation must have been deleted.
+	deleted := f.deletedIDs()
+	for i := range firstCount - 1 {
+		if !slices.Contains(deleted, f.child(i).conv) {
+			t.Errorf("failed conversation %s was not deleted (deleted=%v)", f.child(i).conv, deleted)
+		}
+	}
+
+	// A later rebuild must succeed on its first attempt using the learned cap.
+	m.RebaseHistory()
+	if out := runAgyStep(t, m, req, false); out.err != nil || out.text != "ok" {
+		t.Fatalf("subsequent rebuild = %+v", out)
+	}
+	if f.started() != firstCount+1 {
+		t.Fatalf("subsequent rebuild started %d children, want 1 (learned cap)", f.started()-firstCount)
+	}
+}
+
+// TestAntigravityModel_MaxMessageTokensZeroHistorySurfacesError proves that
+// when agy rejects even a zero-history agent.md, GenerateContent stops retrying
+// and returns agy's error cleanly.
+func TestAntigravityModel_MaxMessageTokensZeroHistorySurfacesError(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.failed("agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0")
+	})
+	m := newTestAgyModel(t)
+	req := agyRequest(strings.Repeat("p", 5000), nil, userContent("hi"))
+	out := runAgyStep(t, m, req, false)
+	if out.err == nil || !strings.Contains(out.err.Error(), "maxMessageTokens must be positive") {
+		t.Fatalf("zero-history budget error = %+v", out)
+	}
+	if f.started() != 1 {
+		t.Fatalf("started %d children with no history to trim, want 1", f.started())
+	}
+	if got := f.deletedIDs(); !slices.Equal(got, []string{f.child(0).conv}) {
+		t.Fatalf("poisoned conversation not deleted: %v", got)
+	}
+}
+
+// TestAntigravityModel_FailedFirstTurnDropsPoisonedConversation proves a new
+// conversation that fails before completing a step is dropped, so a different
+// follow-up message rebuilds fresh instead of resuming the failed conversation.
+func TestAntigravityModel_FailedFirstTurnDropsPoisonedConversation(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		if n == 1 {
+			c.failed("RESOURCE_EXHAUSTED: quota")
+			return
+		}
+		c.text("recovered")
+		c.result("recovered")
+	})
+	m := newTestAgyModel(t)
+	if out := runAgyStep(t, m, agyRequest("s", nil, userContent("first")), false); out.err == nil {
+		t.Fatal("first turn should fail")
+	}
+	req2 := agyRequest("s", nil, userContent("first"), userContent("quota is back, resume"))
+	if out := runAgyStep(t, m, req2, false); out.err != nil || out.text != "recovered" {
+		t.Fatalf("follow-up after failed first turn = %+v", out)
+	}
+	if got := argAfter(f.child(1).args.Argv, "--conversation"); got != "" {
+		t.Fatalf("follow-up resumed failed conversation %q, want fresh rebuild", got)
+	}
+	if !slices.Contains(f.deletedIDs(), f.child(0).conv) {
+		t.Fatalf("failed first conversation %s was not deleted", f.child(0).conv)
+	}
+}
+
+// TestAntigravityModel_LiveMaxMessageTokensRebuilds proves that if an active
+// conversation returns maxMessageTokens must be positive on a follow-up turn,
+// ask deletes it and transparently rebuilds a fresh conversation.
+func TestAntigravityModel_LiveMaxMessageTokensRebuilds(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		if text == "second" && c.conv == "00000000-0000-4000-8000-000000000001" {
+			c.failed("agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0")
+			return
+		}
+		c.text("ok:" + text)
+		c.result("ok:" + text)
+	})
+	m := newTestAgyModel(t)
+	if out := runAgyStep(t, m, agyRequest("s", nil, userContent("first")), false); out.err != nil || out.text != "ok:first" {
+		t.Fatalf("turn 1 = %+v", out)
+	}
+	req2 := agyRequest("s", nil, userContent("first"), agyModelText("ok:first"), userContent("second"))
+	if out := runAgyStep(t, m, req2, false); out.err != nil || out.text != "ok:second" {
+		t.Fatalf("turn 2 = %+v", out)
+	}
+	if f.started() != 2 || argAfter(f.child(1).args.Argv, "--conversation") != "" {
+		t.Fatalf("expected fresh rebuild after live maxMessageTokens, started=%d argv=%q", f.started(), f.child(1).args.Argv)
+	}
+	if !slices.Contains(f.deletedIDs(), f.child(0).conv) {
+		t.Fatalf("poisoned conversation %s was not deleted", f.child(0).conv)
 	}
 }

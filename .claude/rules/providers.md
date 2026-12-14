@@ -265,9 +265,25 @@ implement `ModelLister`.
   message over `agyMaxUserMessage` (agy silently truncates past ~192,000
   characters), or a retry that adds nothing all start a new conversation
   (`rebuildLocked`): ask's prompt plus the history as text
-  (`agyTranscript`) in the agent body (594 KB arrived whole), the newest
+  (`agyTranscriptFit`) in the agent body, the newest
   user message on stdin (or `agyResumeNudge` mid-turn, `agyCurrentNudge`
-  for an over-long one, which goes into the body). The replaced
+  for an over-long one, which goes into the body). Rebuilt transcripts pass
+  tool results through `fitResultLocked` (deduplicated by hash across live
+  calls and rebuilds) and cap `agent.md` plus eager tool schema bytes to
+  `agyMaxBaselineRatio` (50%) of the model's context window at agy's
+  3-byte-per-token estimator (`ByteApproximationTokenCounter`: `(len+2)/3`)
+  — dropping the oldest turns at valid cut points (preserving the original
+  request when it fits within half the budget) so agy's trajectory
+  serializer (`maxMessageTokens = maxTokens - baselineTokens`) stays
+  positive with headroom for new turns. If agy still returns
+  `maxMessageTokens must be positive` (a tighter server-side limit than the
+  catalog assumes, or a live conversation hitting the cap), `readStep`
+  drops and deletes the poisoned conversation and `GenerateContent` halves
+  the history budget and retries automatically (remembering the lowered
+  ceiling in `maxBaselineBytes` for subsequent rebuilds). A brand-new
+  conversation that fails before completing any response or tool call
+  (`!convReady`) is also dropped and deleted so the next message rebuilds
+  rather than resuming a dead conversation. The replaced
   conversation is deleted. **Interrupts:** stream-json has no in-band
   interrupt; `CloseTurn` and a cancelled ctx send SIGINT (agy ends the
   turn, cancels its in-flight MCP call, and exits), refuse the held calls
