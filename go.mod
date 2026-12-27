@@ -23,6 +23,7 @@ require (
 	golang.org/x/oauth2 v0.36.0
 	google.golang.org/adk/v2 v2.0.0
 	google.golang.org/genai v1.77.1-0.20261111230557-78c23d63f56c
+	google.golang.org/protobuf v1.36.11
 )
 
 require (
@@ -95,7 +96,6 @@ require (
 	google.golang.org/api v0.292.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260807164820-c8921c73eeea // indirect
 	google.golang.org/grpc v1.83.0 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/knuth v0.6.0 // indirect
 	modernc.org/token v1.1.0 // indirect

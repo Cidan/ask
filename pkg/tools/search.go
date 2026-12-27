@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -329,10 +330,14 @@ func grepPattern(ctx context.Context, rgPath, pattern string, s GrepSearch, targ
 	switch {
 	case target.sources != nil:
 		matches, errText = grepInTexts(pattern, s, around, target.sources)
-	case rgPath != "":
-		matches, errText = grepWithRg(ctx, rgPath, pattern, s, around, target.root)
 	default:
-		matches, errText = grepWithGo(ctx, pattern, s, around, target.root)
+		if vfsMatches, vfsErr, handled := grepWithVFS(ctx, pattern, s, around, target.root); handled {
+			matches, errText = vfsMatches, vfsErr
+		} else if rgPath != "" {
+			matches, errText = grepWithRg(ctx, rgPath, pattern, s, around, target.root)
+		} else {
+			matches, errText = grepWithGo(ctx, pattern, s, around, target.root)
+		}
 	}
 	if errText != "" {
 		return "", errText
@@ -418,6 +423,44 @@ func capGrepMatches(lines []GrepMatch, around int) ([]GrepMatch, bool) {
 	return lines, false
 }
 
+const maxRgLineKeep = 64 * 1024
+
+var (
+	errNotRegularFile = errors.New("not a regular file")
+	errFileTooLarge   = errors.New("file exceeds size limit")
+)
+
+// readCappedLine reads one newline-delimited record from r, retaining at most
+// maxKeep bytes and discarding any trailing bytes before the newline so
+// arbitrarily long lines never fail with bufio.ErrTooLong or stall the pipe.
+func readCappedLine(r *bufio.Reader, maxKeep int) (string, bool, error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(chunk) > 0 && len(buf) < maxKeep {
+			take := min(len(chunk), maxKeep-len(buf))
+			buf = append(buf, chunk[:take]...)
+		}
+		if err == nil {
+			s := strings.TrimSuffix(string(buf), "\n")
+			s = strings.TrimSuffix(s, "\r")
+			return s, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(buf) == 0 {
+				return "", true, nil
+			}
+			s := strings.TrimSuffix(string(buf), "\n")
+			s = strings.TrimSuffix(s, "\r")
+			return s, false, nil
+		}
+		return "", false, err
+	}
+}
+
 func grepWithRg(ctx context.Context, rgPath, pattern string, s GrepSearch, around int, root string) ([]GrepMatch, string) {
 	args := []string{"-n", "--no-heading", "--color=never", "--null"}
 	if s.LiteralText {
@@ -443,10 +486,19 @@ func grepWithRg(ctx context.Context, rgPath, pattern string, s GrepSearch, aroun
 	var lines []GrepMatch
 	found := 0
 	capped := false
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		m, ok := parseRgLine(sc.Text())
+	var readErr error
+	br := bufio.NewReaderSize(stdout, 64*1024)
+	for {
+		line, eof, err := readCappedLine(br, maxRgLineKeep)
+		if err != nil {
+			readErr = err
+			_ = cmd.Process.Kill()
+			break
+		}
+		if eof {
+			break
+		}
+		m, ok := parseRgLine(line)
 		if !ok {
 			continue
 		}
@@ -460,7 +512,11 @@ func grepWithRg(ctx context.Context, rgPath, pattern string, s GrepSearch, aroun
 		}
 		lines = append(lines, m)
 	}
+	_ = stdout.Close()
 	err = cmd.Wait()
+	if readErr != nil && !capped {
+		return nil, "rg: " + readErr.Error()
+	}
 	if err != nil && !capped {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {
@@ -563,11 +619,18 @@ func grepWithGo(ctx context.Context, pattern string, s GrepSearch, around int, r
 		if err != nil {
 			return nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if d.IsDir() {
 			if d.Name() == ".git" {
 				return filepath.SkipDir
 			}
-			return ctx.Err()
+			return nil
+		}
+		followSymlink := fp == root && d.Type()&fs.ModeSymlink != 0
+		if !d.Type().IsRegular() && !followSymlink {
+			return nil
 		}
 		if s.Include != "" {
 			rel, relErr := filepath.Rel(root, fp)
@@ -579,11 +642,7 @@ func grepWithGo(ctx context.Context, pattern string, s GrepSearch, around int, r
 				return nil
 			}
 		}
-		info, err := d.Info()
-		if err != nil || info.Size() > 1<<20 {
-			return nil
-		}
-		data, err := os.ReadFile(fp)
+		data, err := readRegularFileBounded(fp, 1<<20, followSymlink)
 		if err != nil {
 			return nil
 		}
