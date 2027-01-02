@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -750,6 +751,69 @@ func TestClaudeCodeModel_UnansweredPendingCallRebuildsInsteadOfDeadlocking(t *te
 	}
 	if len(dials.launches) != 2 {
 		t.Fatalf("dialed %d children, want 2 after unanswered pending call", len(dials.launches))
+	}
+}
+
+func TestCCPendingAnchorIndex_MatchesLatestOccurrence(t *testing.T) {
+	modelCall := func(ids ...string) *genai.Content {
+		parts := make([]*genai.Part, 0, len(ids))
+		for _, id := range ids {
+			parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "read"}})
+		}
+		return &genai.Content{Role: "model", Parts: parts}
+	}
+	contents := []*genai.Content{
+		userContent("turn 1"),
+		modelCall("agy_1"),
+		userContent("turn 2"),
+		modelCall("agy_1", "agy_2"),
+		userContent("turn 3"),
+		modelCall("agy_1"),
+		userContent("turn 4"),
+		modelCall("agy_2"),
+	}
+	if got := ccPendingAnchorIndex(contents, map[string]bool{"agy_1": true}); got != 5 {
+		t.Fatalf("single duplicate pending ID anchor = %d, want 5", got)
+	}
+	if got := ccPendingAnchorIndex(contents, map[string]bool{"agy_1": true, "agy_2": true}); got != 5 {
+		t.Fatalf("multi pending ID anchor = %d, want 5", got)
+	}
+	if got := ccPendingAnchorIndex(contents, map[string]bool{"agy_1": true, "missing": true}); got != 5 {
+		t.Fatalf("partial pending match anchor = %d, want 5 (must not rewind to earlier duplicate)", got)
+	}
+	if got := ccPendingAnchorIndex(contents, map[string]bool{"missing": true}); got != -1 {
+		t.Fatalf("missing pending ID anchor = %d, want -1", got)
+	}
+}
+
+func TestClaudeCodeModel_FallbackCallIDsUniqueAcrossInstances(t *testing.T) {
+	fc1 := newFakeConn(8)
+	fc2 := newFakeConn(8)
+	recordDials(t, fc1, fc2)
+	cfg := &genai.GenerateContentConfig{Tools: readTool()}
+
+	m1 := newClaudeCodeModel("claude", "opus", "/repo", false, nil)
+	t.Cleanup(func() { _ = m1.Close() })
+	fc1.push(mcpRequest("r1", 1, "tools/call", map[string]any{
+		"name":      "read",
+		"arguments": map[string]any{"file_path": "a.go"},
+	}))
+	out1 := collect(t, m1, &model.LLMRequest{Config: cfg, Contents: []*genai.Content{userContent("one")}})
+	call1 := lastFunctionCall(out1)
+	if call1 == nil || !strings.HasPrefix(call1.ID, "cc_") || call1.ID == "cc_r1" {
+		t.Fatalf("instance 1 fallback call = %+v, want prefixed unique ID", call1)
+	}
+
+	m2 := newClaudeCodeModel("claude", "opus", "/repo", false, nil)
+	t.Cleanup(func() { _ = m2.Close() })
+	fc2.push(mcpRequest("r1", 1, "tools/call", map[string]any{
+		"name":      "read",
+		"arguments": map[string]any{"file_path": "a.go"},
+	}))
+	out2 := collect(t, m2, &model.LLMRequest{Config: cfg, Contents: []*genai.Content{userContent("two")}})
+	call2 := lastFunctionCall(out2)
+	if call2 == nil || call2.ID == call1.ID {
+		t.Fatalf("instance 2 fallback call = %+v, collides with %q", call2, call1.ID)
 	}
 }
 

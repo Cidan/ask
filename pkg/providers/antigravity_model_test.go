@@ -1399,3 +1399,132 @@ func TestAntigravityModel_UnansweredPendingCallRebuildsInsteadOfDeadlocking(t *t
 		t.Fatalf("started %d children, want rebuild on unanswered pending call", f.started())
 	}
 }
+
+// TestAntigravityModel_CallIDsAreUniqueAcrossInstances proves separate model
+// instances (such as across a session restart) never reuse bare sequential
+// tool-call IDs that could collide with historical events in the same session.
+func TestAntigravityModel_CallIDsAreUniqueAcrossInstances(t *testing.T) {
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		if _, err := c.callTool("read", map[string]any{"file_path": "a.go"}); err != nil {
+			c.failed("call: " + err.Error())
+			return
+		}
+		c.text("done")
+		c.result("done")
+	})
+	_ = f
+
+	m1 := newTestAgyModel(t)
+	out1 := runAgyStep(t, m1, agyRequest("s", readTool(), userContent("first")), false)
+	if out1.err != nil || len(out1.calls) != 1 {
+		t.Fatalf("instance 1 step 1 = %+v", out1)
+	}
+	fc1 := out1.calls[0]
+	if !strings.HasPrefix(fc1.ID, "agy_") || fc1.ID == "agy_1" {
+		t.Fatalf("instance 1 call ID = %q, want prefixed unique ID", fc1.ID)
+	}
+	fr1 := agyCallResponse(fc1, map[string]any{"content": "package a"})
+	if out := runAgyStep(t, m1, agyRequest("s", readTool(), userContent("first"), agyModelCall(fc1), fr1), false); out.err != nil || out.text != "done" {
+		t.Fatalf("instance 1 step 2 = %+v", out)
+	}
+
+	m2 := newTestAgyModel(t)
+	history := []*genai.Content{
+		userContent("first"),
+		agyModelCall(fc1),
+		fr1,
+		agyModelText("done"),
+		userContent("second"),
+	}
+	out2 := runAgyStep(t, m2, agyRequest("s", readTool(), history...), false)
+	if out2.err != nil || len(out2.calls) != 1 {
+		t.Fatalf("instance 2 step 1 = %+v", out2)
+	}
+	fc2 := out2.calls[0]
+	if fc2.ID == fc1.ID {
+		t.Fatalf("resumed instance reused call ID %q", fc2.ID)
+	}
+	fr2 := agyCallResponse(fc2, map[string]any{"content": "package b"})
+	history = append(history, agyModelCall(fc2), fr2)
+	if out := runAgyStep(t, m2, agyRequest("s", readTool(), history...), false); out.err != nil || out.text != "done" {
+		t.Fatalf("instance 2 step 2 = %+v", out)
+	}
+}
+
+// TestAntigravityModel_DuplicateCallIDInHistoryAndResponsesDoesNotPanic proves
+// neither a historical duplicate FunctionCall ID nor duplicate FunctionResponse
+// parts for a pending call cause a nil pointer dereference or rewind past the
+// live tool call.
+func TestAntigravityModel_DuplicateCallIDInHistoryAndResponsesDoesNotPanic(t *testing.T) {
+	got := make(chan string, 2)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		r1, err := c.callTool("read", map[string]any{"file_path": "live1.go"})
+		if err != nil {
+			c.failed("call 1: " + err.Error())
+			return
+		}
+		got <- resultText(r1)
+
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		r2, err := c.callTool("read", map[string]any{"file_path": "live2.go"})
+		if err != nil {
+			c.failed("call 2: " + err.Error())
+			return
+		}
+		got <- resultText(r2)
+
+		c.text("recovered")
+		c.result("recovered")
+	})
+	m := newTestAgyModel(t)
+	oldUser := userContent("earlier turn")
+	newUser := userContent("resumed turn")
+	out1 := runAgyStep(t, m, agyRequest("s", readTool(), oldUser, newUser), false)
+	if out1.err != nil || len(out1.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out1)
+	}
+	fc1 := out1.calls[0]
+	// Simulate a historical transcript entry carrying the exact same ID before
+	// the live call, as happens when ADK rearranges duplicate legacy IDs.
+	oldCall := &genai.FunctionCall{ID: fc1.ID, Name: "read", Args: map[string]any{"file_path": "old.go"}}
+	oldResp := agyCallResponse(oldCall, map[string]any{"content": "stale content"})
+	liveResp := agyCallResponse(fc1, map[string]any{"content": "live content 1"})
+	rem := userContent("<system_reminder>\nKeep going.\n</system_reminder>")
+
+	out2 := runAgyStep(t, m, agyRequest("s", readTool(),
+		oldUser, agyModelCall(oldCall), oldResp, agyModelText("earlier reply"),
+		newUser, agyModelCall(fc1), liveResp, rem,
+	), false)
+	if out2.err != nil || len(out2.calls) != 1 {
+		t.Fatalf("step 2 = %+v", out2)
+	}
+	if res1 := <-got; !strings.Contains(res1, "live content 1") || !strings.Contains(res1, "<system_reminder>") {
+		t.Fatalf("call 1 result = %q, want live content 1 with reminder", res1)
+	}
+
+	// Also deliver duplicate FunctionResponse parts for the same pending ID
+	// within a single step to verify deduplication in continueLocked.
+	fc2 := out2.calls[0]
+	dupResp := &genai.Content{
+		Role: "user",
+		Parts: []*genai.Part{
+			{FunctionResponse: &genai.FunctionResponse{ID: fc2.ID, Name: fc2.Name, Response: map[string]any{"content": "first copy"}}},
+			{FunctionResponse: &genai.FunctionResponse{ID: fc2.ID, Name: fc2.Name, Response: map[string]any{"content": "live content 2"}}},
+		},
+	}
+	out3 := runAgyStep(t, m, agyRequest("s", readTool(),
+		oldUser, agyModelCall(oldCall), oldResp, agyModelText("earlier reply"),
+		newUser, agyModelCall(fc1), liveResp, agyModelCall(fc2), dupResp,
+	), false)
+	if out3.err != nil || out3.text != "recovered" {
+		t.Fatalf("step 3 = %+v", out3)
+	}
+	if res2 := <-got; res2 != "live content 2" {
+		t.Fatalf("call 2 result = %q, want live content 2", res2)
+	}
+	if f.started() != 1 || f.child(0).wasInterrupted() {
+		t.Fatalf("child interrupted or restarted: started=%d interrupted=%v", f.started(), f.child(0).wasInterrupted())
+	}
+}
