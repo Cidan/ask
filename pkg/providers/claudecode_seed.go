@@ -415,25 +415,41 @@ func ccLastPersistedIndex(contents []*genai.Content) int {
 	return end
 }
 
-// ccPendingAnchorIndex returns the earliest model content index in contents
-// carrying a FunctionCall whose ID is in pending, or -1 if none matches.
+// ccPendingAnchorIndex returns the earliest model content index among the
+// latest occurrences in contents of each FunctionCall whose ID is in pending,
+// or -1 if none matches. Matching each pending ID from the tail ensures an
+// earlier duplicate ID in session history does not rewind the anchor past the
+// live call.
 func ccPendingAnchorIndex[V any](contents []*genai.Content, pending map[string]V) int {
 	if len(pending) == 0 {
 		return -1
 	}
+	remaining := len(pending)
+	seen := make(map[string]struct{}, remaining)
 	earliest := -1
-	for i := len(contents) - 1; i >= 0; i-- {
+	for i := len(contents) - 1; i >= 0 && remaining > 0; i-- {
 		c := contents[i]
 		if !isModelContent(c) {
 			continue
 		}
+		matched := false
 		for _, p := range c.Parts {
-			if p != nil && p.FunctionCall != nil {
-				if _, ok := pending[p.FunctionCall.ID]; ok {
-					earliest = i
-					break
-				}
+			if p == nil || p.FunctionCall == nil {
+				continue
 			}
+			id := p.FunctionCall.ID
+			if _, isPending := pending[id]; !isPending {
+				continue
+			}
+			if _, already := seen[id]; already {
+				continue
+			}
+			seen[id] = struct{}{}
+			remaining--
+			matched = true
+		}
+		if matched {
+			earliest = i
 		}
 	}
 	return earliest

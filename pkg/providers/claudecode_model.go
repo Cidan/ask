@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -32,9 +33,10 @@ var ccBatchWindow = 30 * time.Millisecond
 // history, so only new content is ever sent — until RebaseHistory, after which
 // the next call replaces the child with one seeded from that call's request.
 type claudeCodeModel struct {
-	binary  string
-	modelID string
-	cwd     string
+	binary     string
+	modelID    string
+	cwd        string
+	callPrefix string
 
 	nativeWebSearch bool             // pass --tools WebSearch to the child
 	sink            ObservedToolSink // renders native tool activity; may be nil
@@ -89,6 +91,7 @@ func newClaudeCodeModel(binary, modelID, cwd string, nativeWebSearch bool, sink 
 		binary:          binary,
 		modelID:         modelID,
 		cwd:             cwd,
+		callPrefix:      rand.Text()[:12],
 		nativeWebSearch: nativeWebSearch,
 		sink:            sink,
 		pending:         map[string]ccPending{},
@@ -571,7 +574,7 @@ func (m *claudeCodeModel) handleMCP(conn ccConn, requestID string, raw json.RawM
 		_ = json.Unmarshal(msg.Params, &p)
 		id := p.Meta.ToolUseID
 		if id == "" {
-			id = fmt.Sprintf("cc_%s", requestID)
+			id = fmt.Sprintf("cc_%s_%s", m.callPrefix, requestID)
 		}
 		m.mu.Lock()
 		m.pending[id] = ccPending{requestID: requestID, innerID: msg.ID}

@@ -302,6 +302,7 @@ func (m *antigravityModel) anchorLocked(contents []*genai.Content) (int, bool) {
 func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) error {
 	var users []*genai.Content
 	var answers []string
+	lastAnswer := ""
 	results := map[string]agyCallResult{}
 	lastPersisted := start
 	for i := start + 1; i < len(contents); i++ {
@@ -320,21 +321,22 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 					continue
 				}
 				text, isErr := cliToolResultText(p.FunctionResponse.Response)
+				if _, seen := results[id]; !seen {
+					answers = append(answers, id)
+				}
 				results[id] = agyCallResult{text: text, isErr: isErr}
-				answers = append(answers, id)
+				lastAnswer = id
 			}
-		case len(answers) > 0 && len(users) == 0 && ccIsReminderContent(c):
+		case lastAnswer != "" && len(users) == 0 && ccIsReminderContent(c):
 			// Fold per-request reminders onto the active tool result so they
 			// do not interrupt the running child or block trailing tool images.
 			if rt := ccReminderText(c); rt != "" {
-				last := answers[len(answers)-1]
-				r := results[last]
+				r := results[lastAnswer]
 				r.text = strings.TrimSpace(r.text + "\n\n" + rt)
-				results[last] = r
+				results[lastAnswer] = r
 			}
-		case len(answers) > 0 && len(users) == 0 && ccIsToolImageContent(c):
-			last := answers[len(answers)-1]
-			r := results[last]
+		case lastAnswer != "" && len(users) == 0 && ccIsToolImageContent(c):
+			r := results[lastAnswer]
 			for _, p := range c.Parts {
 				switch {
 				case p == nil:
@@ -344,7 +346,7 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 					r.text = strings.TrimSpace(r.text + "\n" + p.Text)
 				}
 			}
-			results[last] = r
+			results[lastAnswer] = r
 		default:
 			lastPersisted = i
 			users = append(users, c)
@@ -372,9 +374,13 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 	}
 
 	for _, id := range answers {
+		call, ok := m.pending[id]
+		if !ok || call == nil {
+			continue
+		}
 		r := results[id]
-		r.text = m.fitResultLocked(m.pending[id].name, r.text)
-		m.pending[id].reply <- r
+		r.text = m.fitResultLocked(call.name, r.text)
+		call.reply <- r
 		delete(m.pending, id)
 	}
 	if strings.TrimSpace(text) != "" {

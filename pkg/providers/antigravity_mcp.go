@@ -33,6 +33,7 @@ type agyMCP struct {
 	httpSrv *http.Server
 	url     string
 	token   string
+	prefix  string
 
 	calls     chan *agyCall
 	closed    chan struct{}
@@ -65,6 +66,7 @@ func newAgyMCP() (*agyMCP, error) {
 	}
 	s := &agyMCP{
 		token:  rand.Text() + rand.Text(),
+		prefix: rand.Text()[:12],
 		calls:  make(chan *agyCall, 16),
 		closed: make(chan struct{}),
 		tools:  map[string]bool{},
@@ -152,7 +154,7 @@ func (s *agyMCP) handler(name string) mcp.ToolHandler {
 			}
 		}
 		call := &agyCall{
-			id:    fmt.Sprintf("agy_%d", s.seq.Add(1)),
+			id:    fmt.Sprintf("agy_%s_%d", s.prefix, s.seq.Add(1)),
 			name:  name,
 			args:  args,
 			reply: make(chan agyCallResult, 1),
