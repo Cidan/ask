@@ -273,8 +273,15 @@ func (m *antigravityModel) ensureLocked() error {
 // contents: the last content it was sent, or — when that content is gone —
 // its latest reply. See claudeCodeModel.anchorLocked.
 func (m *antigravityModel) anchorLocked(contents []*genai.Content) (int, bool) {
+	pendingIdx := ccPendingAnchorIndex(contents, m.pending)
 	if i, ok := ccLocateMark(contents, m.consumed); ok {
-		return i, true
+		if pendingIdx < 0 || i <= pendingIdx {
+			return i, true
+		}
+		return pendingIdx, true
+	}
+	if pendingIdx >= 0 {
+		return pendingIdx, true
 	}
 	for i := len(contents) - 1; i >= 0; i-- {
 		if isModelContent(contents[i]) {
@@ -285,21 +292,25 @@ func (m *antigravityModel) anchorLocked(contents []*genai.Content) (int, bool) {
 }
 
 // continueLocked delivers what follows contents[start] to the conversation:
-// function responses answer the calls agy is blocked on, images a tool
-// rendered ride its result, and a new user message is written as a turn —
-// after interrupting a turn ADK abandoned. A conversation whose child is gone
-// is resumed first. It returns errAgyRebuild when the conversation cannot take
-// what is new: a stopped child with no user message to resume on, a message
-// too long for stdin, or a request that adds nothing for an idle child (a
-// retry).
+// function responses answer the calls agy is blocked on, per-request reminders
+// and tool-rendered images ride the active tool result, and a new user message
+// is written as a turn — after interrupting a turn ADK abandoned. A
+// conversation whose child is gone is resumed first. It returns errAgyRebuild
+// when the conversation cannot take what is new: a stopped child with no user
+// message to resume on, a message too long for stdin, or a request that leaves
+// the child idle or blocked on unanswered calls.
 func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) error {
 	var users []*genai.Content
 	var answers []string
 	results := map[string]agyCallResult{}
-	for _, c := range contents[start+1:] {
+	lastPersisted := start
+	for i := start + 1; i < len(contents); i++ {
+		c := contents[i]
 		switch {
 		case isModelContent(c):
+			lastPersisted = i
 		case hasFunctionResponses(c):
+			lastPersisted = i
 			for _, p := range c.Parts {
 				if p == nil || p.FunctionResponse == nil {
 					continue
@@ -312,7 +323,16 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 				results[id] = agyCallResult{text: text, isErr: isErr}
 				answers = append(answers, id)
 			}
-		case len(answers) > 0 && len(users) == 0 && agyToolImageContent(c):
+		case len(answers) > 0 && len(users) == 0 && ccIsReminderContent(c):
+			// Fold per-request reminders onto the active tool result so they
+			// do not interrupt the running child or block trailing tool images.
+			if rt := ccReminderText(c); rt != "" {
+				last := answers[len(answers)-1]
+				r := results[last]
+				r.text = strings.TrimSpace(r.text + "\n\n" + rt)
+				results[last] = r
+			}
+		case len(answers) > 0 && len(users) == 0 && ccIsToolImageContent(c):
 			last := answers[len(answers)-1]
 			r := results[last]
 			for _, p := range c.Parts {
@@ -326,6 +346,7 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 			}
 			results[last] = r
 		default:
+			lastPersisted = i
 			users = append(users, c)
 		}
 	}
@@ -346,7 +367,7 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 			return errAgyRebuild
 		}
 	}
-	if len(answers) == 0 && strings.TrimSpace(text) == "" && !m.inTurn {
+	if strings.TrimSpace(text) == "" && ((!m.inTurn && len(answers) == 0) || len(results) < len(m.pending)) {
 		return errAgyRebuild
 	}
 
@@ -370,24 +391,10 @@ func (m *antigravityModel) continueLocked(contents []*genai.Content, start int) 
 			return err
 		}
 	}
-	m.consumed = ccMarkAt(contents, len(contents)-1)
-	return nil
-}
-
-// agyToolImageContent reports whether c is what ask's image injection hook
-// appends after a tool rendered an image: image parts, with at most a caption.
-func agyToolImageContent(c *genai.Content) bool {
-	images := 0
-	for _, p := range c.Parts {
-		switch {
-		case p == nil:
-		case p.InlineData != nil && len(p.InlineData.Data) > 0:
-			images++
-		case p.FunctionCall != nil || p.FunctionResponse != nil:
-			return false
-		}
+	if lastPersisted >= 0 && lastPersisted < len(contents) {
+		m.consumed = ccMarkAt(contents, lastPersisted)
 	}
-	return images > 0
+	return nil
 }
 
 // rebuildLocked replaces the conversation with a new one whose agent carries
@@ -430,8 +437,10 @@ func (m *antigravityModel) rebuildLocked(req *model.LLMRequest, tools []ccTool, 
 	if err := m.conn.writeUser(text); err != nil {
 		return agySendInfo{}, err
 	}
-	if n := len(req.Contents); n > 0 {
-		m.consumed = ccMarkAt(req.Contents, n-1)
+	if idx := ccLastPersistedIndex(req.Contents); idx >= 0 {
+		m.consumed = ccMarkAt(req.Contents, idx)
+	} else {
+		m.consumed = ccMark{}
 	}
 	return agySendInfo{
 		rebuilt:       true,

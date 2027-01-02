@@ -621,6 +621,138 @@ func TestClaudeCode_ListModels_FallsBackToCatalog(t *testing.T) {
 	}
 }
 
+// TestClaudeCodeModel_ConsecutiveIdenticalToolImageReadsAnswerBothCalls proves
+// reading the same image twice in consecutive steps does not let m.consumed
+// collide with the second step's ephemeral ImageInjectionHook content and skip
+// answering the second pending tool call.
+func TestClaudeCodeModel_ConsecutiveIdenticalToolImageReadsAnswerBothCalls(t *testing.T) {
+	fc := newFakeConn(16)
+	dials := recordDials(t, fc)
+	m := newClaudeCodeModel("claude", "opus", "/repo", false, nil)
+	t.Cleanup(func() { _ = m.Close() })
+
+	cfg := &genai.GenerateContentConfig{Tools: readTool()}
+	user := userContent("inspect screenshot")
+
+	fc.push(mcpRequest("r1", 1, "tools/call", map[string]any{
+		"name":      "read",
+		"arguments": map[string]any{"file_path": "/tmp/shot.png"},
+		"_meta":     map[string]any{"claudecode/toolUseId": "T1"},
+	}))
+	out1 := collect(t, m, &model.LLMRequest{Config: cfg, Contents: []*genai.Content{user}})
+	fc1 := lastFunctionCall(out1)
+	if fc1 == nil || fc1.ID != "T1" {
+		t.Fatalf("step 1 call = %+v, want T1", fc1)
+	}
+
+	fr1 := &genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		ID: "T1", Name: "read", Response: map[string]any{"content": "Displaying /tmp/shot.png — a 1440×900 png image (shown below)."},
+	}}}}
+	img1 := &genai.Content{Role: "user", Parts: []*genai.Part{
+		{Text: "/tmp/shot.png (1440×900):"},
+		{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}}},
+	}}
+	fc.push(mcpRequest("r2", 2, "tools/call", map[string]any{
+		"name":      "read",
+		"arguments": map[string]any{"file_path": "/tmp/shot.png"},
+		"_meta":     map[string]any{"claudecode/toolUseId": "T2"},
+	}))
+	out2 := collect(t, m, &model.LLMRequest{
+		Config:   cfg,
+		Contents: []*genai.Content{user, {Role: "model", Parts: []*genai.Part{{FunctionCall: fc1}}}, fr1, img1},
+	})
+	fc2 := lastFunctionCall(out2)
+	if fc2 == nil || fc2.ID != "T2" {
+		t.Fatalf("step 2 call = %+v, want T2", fc2)
+	}
+
+	sentBefore := len(fc.sent)
+	fr2 := &genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		ID: "T2", Name: "read", Response: map[string]any{"content": "Displaying /tmp/shot.png — a 1440×900 png image (shown below)."},
+	}}}}
+	img2 := &genai.Content{Role: "user", Parts: []*genai.Part{
+		{Text: "/tmp/shot.png (1440×900):"},
+		{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{4, 5, 6}}},
+	}}
+	fc.push(resultFrame("saw both"))
+	// Step 1's ephemeral img1 is absent from step 3's request, matching ADK.
+	out3 := collect(t, m, &model.LLMRequest{
+		Config: cfg,
+		Contents: []*genai.Content{
+			user,
+			{Role: "model", Parts: []*genai.Part{{FunctionCall: fc1}}},
+			fr1,
+			{Role: "model", Parts: []*genai.Part{{FunctionCall: fc2}}},
+			fr2,
+			img2,
+		},
+	})
+	if txt := lastText(out3); txt != "saw both" {
+		t.Fatalf("step 3 text = %q, want saw both", txt)
+	}
+	if len(dials.launches) != 1 {
+		t.Fatalf("dialed %d children, want 1", len(dials.launches))
+	}
+	answeredT2 := false
+	for _, s := range fc.sent[sentBefore:] {
+		if resp, ok := s["response"].(map[string]any); ok && resp["request_id"] == "r2" {
+			answeredT2 = true
+		}
+	}
+	if !answeredT2 {
+		t.Fatalf("second pending tool call r2 was not answered; sent=%+v", fc.sent[sentBefore:])
+	}
+}
+
+// TestClaudeCodeModel_UnansweredPendingCallRebuildsInsteadOfDeadlocking proves
+// drainLocked rebuilds the child rather than entering readStep with a pending
+// call left unanswered, and ccLastPersistedIndex preserves user-pasted images.
+func TestClaudeCodeModel_UnansweredPendingCallRebuildsInsteadOfDeadlocking(t *testing.T) {
+	// User-pasted image (preceded by model turn) stays persisted; tool image
+	// and reminder trailing a FunctionResponse are skipped.
+	pasted := &genai.Content{Role: "user", Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1}}}}}
+	if got := ccLastPersistedIndex([]*genai.Content{userContent("hi"), {Role: "model", Parts: []*genai.Part{{Text: "ok"}}}, pasted}); got != 2 {
+		t.Fatalf("ccLastPersistedIndex(pasted) = %d, want 2", got)
+	}
+	fr := &genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "T1", Name: "read", Response: map[string]any{"content": "ok"}}}}}
+	rem := userContent("<system_reminder>\nUpdate todos.\n</system_reminder>")
+	if got := ccLastPersistedIndex([]*genai.Content{userContent("hi"), fr, rem, pasted}); got != 1 {
+		t.Fatalf("ccLastPersistedIndex(fr+rem+img) = %d, want 1", got)
+	}
+
+	fc1 := newFakeConn(8)
+	fc1.answerInterrupts(0)
+	fc2 := newFakeConn(8)
+	dials := recordDials(t, fc1, fc2)
+	m := newClaudeCodeModel("claude", "opus", "/repo", false, nil)
+	t.Cleanup(func() { _ = m.Close() })
+
+	cfg := &genai.GenerateContentConfig{Tools: readTool()}
+	user := userContent("go")
+	fc1.push(mcpRequest("r1", 1, "tools/call", map[string]any{
+		"name":      "read",
+		"arguments": map[string]any{"file_path": "a.go"},
+		"_meta":     map[string]any{"claudecode/toolUseId": "T1"},
+	}))
+	out1 := collect(t, m, &model.LLMRequest{Config: cfg, Contents: []*genai.Content{user}})
+	call := lastFunctionCall(out1)
+	if call == nil {
+		t.Fatal("step 1 yielded no call")
+	}
+
+	fc2.push(resultFrame("rebuilt"))
+	out2 := collect(t, m, &model.LLMRequest{
+		Config:   cfg,
+		Contents: []*genai.Content{user, {Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}},
+	})
+	if txt := lastText(out2); txt != "rebuilt" {
+		t.Fatalf("step 2 text = %q, want rebuilt", txt)
+	}
+	if len(dials.launches) != 2 {
+		t.Fatalf("dialed %d children, want 2 after unanswered pending call", len(dials.launches))
+	}
+}
+
 // ---- assertion helpers ----
 
 func lastFunctionCall(rs []*model.LLMResponse) *genai.FunctionCall {

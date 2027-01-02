@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -338,4 +339,102 @@ func ccLocateMark(contents []*genai.Content, m ccMark) (int, bool) {
 		seen++
 	}
 	return 0, false
+}
+
+const (
+	ccReminderBlockOpen  = "<system_reminder>\n"
+	ccReminderBlockClose = "\n</system_reminder>"
+)
+
+// ccIsReminderContent reports whether c is a per-request system reminder
+// appended by a request hook, which ADK does not persist across requests.
+func ccIsReminderContent(c *genai.Content) bool {
+	if c == nil || isModelContent(c) || hasFunctionResponses(c) {
+		return false
+	}
+	text := ""
+	for _, p := range c.Parts {
+		if p == nil {
+			continue
+		}
+		if p.InlineData != nil || p.FunctionCall != nil || p.FunctionResponse != nil || p.Thought || p.Text == "" {
+			return false
+		}
+		if text != "" {
+			return false
+		}
+		text = p.Text
+	}
+	return strings.HasPrefix(text, ccReminderBlockOpen) && strings.HasSuffix(text, ccReminderBlockClose)
+}
+
+func ccReminderText(c *genai.Content) string {
+	if !ccIsReminderContent(c) {
+		return ""
+	}
+	for _, p := range c.Parts {
+		if p != nil && p.Text != "" {
+			return p.Text
+		}
+	}
+	return ""
+}
+
+// ccIsToolImageContent reports whether c is an image content appended by the
+// image injection hook: one or more inline images with optional caption text
+// and no function call or response parts.
+func ccIsToolImageContent(c *genai.Content) bool {
+	if c == nil || isModelContent(c) {
+		return false
+	}
+	images := 0
+	for _, p := range c.Parts {
+		switch {
+		case p == nil:
+		case p.InlineData != nil && len(p.InlineData.Data) > 0:
+			images++
+		case p.FunctionCall != nil || p.FunctionResponse != nil:
+			return false
+		}
+	}
+	return images > 0
+}
+
+// ccLastPersistedIndex returns the index of the last content ADK persists in
+// session history, skipping trailing per-request hook contents (reminders and
+// tool-injected images) that follow a function response.
+func ccLastPersistedIndex(contents []*genai.Content) int {
+	end := len(contents) - 1
+	probe := end
+	for probe >= 0 && (ccIsReminderContent(contents[probe]) || ccIsToolImageContent(contents[probe])) {
+		probe--
+	}
+	if probe < end && probe >= 0 && hasFunctionResponses(contents[probe]) {
+		return probe
+	}
+	return end
+}
+
+// ccPendingAnchorIndex returns the earliest model content index in contents
+// carrying a FunctionCall whose ID is in pending, or -1 if none matches.
+func ccPendingAnchorIndex[V any](contents []*genai.Content, pending map[string]V) int {
+	if len(pending) == 0 {
+		return -1
+	}
+	earliest := -1
+	for i := len(contents) - 1; i >= 0; i-- {
+		c := contents[i]
+		if !isModelContent(c) {
+			continue
+		}
+		for _, p := range c.Parts {
+			if p != nil && p.FunctionCall != nil {
+				if _, ok := pending[p.FunctionCall.ID]; ok {
+					earliest = i
+					break
+				}
+			}
+		}
+	}
+	return earliest
 }
