@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"os"
@@ -14,6 +15,8 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
+
+var errCCRebuild = errors.New("claude-code: rebuild the child")
 
 // ccBatchWindow is how long the adapter waits after the first tools/call of a
 // step for sibling calls before yielding the batch. Read-only tools arrive
@@ -152,7 +155,10 @@ func (m *claudeCodeModel) send(req *model.LLMRequest) error {
 	m.tools = ccToolsFromRequest(reqTools(req))
 	if m.started && m.conn != nil && !m.rebase {
 		if start, ok := m.anchorLocked(req.Contents); ok {
-			return m.drainLocked(req.Contents, start)
+			err := m.drainLocked(req.Contents, start)
+			if !errors.Is(err, errCCRebuild) {
+				return err
+			}
 		}
 	}
 	// The old child is killed, so its exit status is always an error.
@@ -221,23 +227,28 @@ func (m *claudeCodeModel) spawnLocked(req *model.LLMRequest) error {
 			return err
 		}
 	}
-	if n := len(req.Contents); n > 0 {
-		m.consumed = ccMarkAt(req.Contents, n-1)
+	if idx := ccLastPersistedIndex(req.Contents); idx >= 0 {
+		m.consumed = ccMarkAt(req.Contents, idx)
+	} else {
+		m.consumed = ccMark{}
 	}
 	return nil
 }
 
 // anchorLocked finds where the child's history ends in contents: the last
-// content it was sent, or — when that content is gone — its latest reply. It
-// reports false when contents carry neither, so the child holds nothing the
-// request does.
-//
-// The boundary is a mark, not a count: request hooks add one-off contents
-// that the next request no longer carries (a tool-rendered image), so a count
-// drifts, and a mark on such a content no longer resolves. Caller holds m.mu.
+// persisted content it was sent, or — when that content is gone — its latest
+// reply. When the child is blocked on pending calls, the anchor never advances
+// past the model content carrying those calls. Caller holds m.mu.
 func (m *claudeCodeModel) anchorLocked(contents []*genai.Content) (int, bool) {
+	pendingIdx := ccPendingAnchorIndex(contents, m.pending)
 	if i, ok := ccLocateMark(contents, m.consumed); ok {
-		return i, true
+		if pendingIdx < 0 || i <= pendingIdx {
+			return i, true
+		}
+		return pendingIdx, true
+	}
+	if pendingIdx >= 0 {
+		return pendingIdx, true
 	}
 	for i := len(contents) - 1; i >= 0; i-- {
 		if isModelContent(contents[i]) {
@@ -250,18 +261,33 @@ func (m *claudeCodeModel) anchorLocked(contents []*genai.Content) (int, bool) {
 // drainLocked sends what follows contents[start]: function responses answer
 // pending tool calls; a user content is written as a user frame (interrupting
 // any abandoned pending calls first); model contents are the child's own
-// replies and are skipped. Caller holds m.mu.
+// replies and are skipped. Returns errCCRebuild when pending calls remain
+// unanswered so the caller replaces the child rather than deadlocking in
+// readStep. Caller holds m.mu.
 func (m *claudeCodeModel) drainLocked(contents []*genai.Content, start int) error {
-	for _, c := range contents[start+1:] {
+	answered := false
+	sawUser := false
+	lastPersisted := start
+	for i := start + 1; i < len(contents); i++ {
+		c := contents[i]
 		switch {
 		case isModelContent(c):
+			lastPersisted = i
 		case hasFunctionResponses(c):
+			lastPersisted = i
 			for _, p := range c.Parts {
 				if p != nil && p.FunctionResponse != nil {
-					m.answerCall(p.FunctionResponse)
+					if m.answerCall(p.FunctionResponse) {
+						answered = true
+					}
 				}
 			}
 		default:
+			ephemeral := answered && !sawUser && (ccIsReminderContent(c) || ccIsToolImageContent(c))
+			if !ephemeral {
+				sawUser = true
+				lastPersisted = i
+			}
 			if len(m.pending) > 0 {
 				m.interruptLocked() // ADK abandoned the turn; unblock the child
 			}
@@ -270,8 +296,11 @@ func (m *claudeCodeModel) drainLocked(contents []*genai.Content, start int) erro
 			}
 		}
 	}
-	if n := len(contents); n > 0 {
-		m.consumed = ccMarkAt(contents, n-1)
+	if len(m.pending) > 0 {
+		return errCCRebuild
+	}
+	if lastPersisted >= 0 && lastPersisted < len(contents) {
+		m.consumed = ccMarkAt(contents, lastPersisted)
 	}
 	return nil
 }
@@ -569,11 +598,11 @@ func (m *claudeCodeModel) handleMCP(conn ccConn, requestID string, raw json.RawM
 }
 
 // answerCall delivers a tool result back to the child as the reply to its
-// pending tools/call. Caller holds m.mu.
-func (m *claudeCodeModel) answerCall(fr *genai.FunctionResponse) {
+// pending tools/call, returning whether fr matched a pending call. Caller holds m.mu.
+func (m *claudeCodeModel) answerCall(fr *genai.FunctionResponse) bool {
 	p, ok := m.pending[fr.ID]
 	if !ok || m.conn == nil {
-		return
+		return false
 	}
 	delete(m.pending, fr.ID)
 	text, isErr := cliToolResultText(fr.Response)
@@ -590,6 +619,7 @@ func (m *claudeCodeModel) answerCall(fr *genai.FunctionResponse) {
 			},
 		}},
 	}})
+	return true
 }
 
 func (m *claudeCodeModel) interrupt() {

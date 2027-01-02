@@ -1226,3 +1226,176 @@ func TestAntigravityModel_LiveMaxMessageTokensRebuilds(t *testing.T) {
 		t.Fatalf("poisoned conversation %s was not deleted", f.child(0).conv)
 	}
 }
+
+// TestAntigravityModel_ConsecutiveIdenticalToolImageReadsDoNotDeadlock proves
+// reading the same image path on consecutive steps answers every pending MCP
+// call with its image rather than matching the previous step's ephemeral
+// ImageInjectionHook content as already consumed.
+func TestAntigravityModel_ConsecutiveIdenticalToolImageReadsDoNotDeadlock(t *testing.T) {
+	got := make(chan *mcp.CallToolResult, 2)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		r1, err := c.callTool("read", map[string]any{"file_path": "/tmp/shot.png"})
+		if err != nil {
+			c.failed("call 1: " + err.Error())
+			return
+		}
+		got <- r1
+
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		r2, err := c.callTool("read", map[string]any{"file_path": "/tmp/shot.png"})
+		if err != nil {
+			c.failed("call 2: " + err.Error())
+			return
+		}
+		got <- r2
+
+		c.text("saw both")
+		c.result("saw both")
+	})
+	m := newTestAgyModel(t)
+	user := userContent("inspect screenshot")
+	out1 := runAgyStep(t, m, agyRequest("s", readTool(), user), false)
+	if out1.err != nil || len(out1.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out1)
+	}
+	fc1 := out1.calls[0]
+	fr1 := agyCallResponse(fc1, map[string]any{"content": "Displaying /tmp/shot.png — a 1440×900 png image (shown below)."})
+	img1 := &genai.Content{Role: "user", Parts: []*genai.Part{
+		{Text: "/tmp/shot.png (1440×900):"},
+		{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}}},
+	}}
+	out2 := runAgyStep(t, m, agyRequest("s", readTool(), user, agyModelCall(fc1), fr1, img1), false)
+	if out2.err != nil || len(out2.calls) != 1 {
+		t.Fatalf("step 2 = %+v", out2)
+	}
+	fc2 := out2.calls[0]
+	fr2 := agyCallResponse(fc2, map[string]any{"content": "Displaying /tmp/shot.png — a 1440×900 png image (shown below)."})
+	img2 := &genai.Content{Role: "user", Parts: []*genai.Part{
+		{Text: "/tmp/shot.png (1440×900):"},
+		{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{4, 5, 6}}},
+	}}
+	// Step 1's ephemeral img1 is absent from step 3's request, matching ADK.
+	out3 := runAgyStep(t, m, agyRequest("s", readTool(), user, agyModelCall(fc1), fr1, agyModelCall(fc2), fr2, img2), false)
+	if out3.err != nil || out3.text != "saw both" {
+		t.Fatalf("step 3 = %+v", out3)
+	}
+	if f.started() != 1 {
+		t.Fatalf("started %d children, want 1", f.started())
+	}
+	res1, res2 := <-got, <-got
+	if len(res1.Content) != 2 {
+		t.Fatalf("result 1 = %+v", res1.Content)
+	}
+	if ic, ok := res1.Content[1].(*mcp.ImageContent); !ok || string(ic.Data) != string([]byte{1, 2, 3}) {
+		t.Fatalf("result 1 image = %+v", res1.Content[1])
+	}
+	if len(res2.Content) != 2 {
+		t.Fatalf("result 2 = %+v", res2.Content)
+	}
+	if ic, ok := res2.Content[1].(*mcp.ImageContent); !ok || string(ic.Data) != string([]byte{4, 5, 6}) {
+		t.Fatalf("result 2 image = %+v", res2.Content[1])
+	}
+}
+
+// TestAntigravityModel_ReminderAndToolImageRideToolResultWithoutInterrupt
+// proves a per-request system reminder between a FunctionResponse and an
+// injected image rides the MCP tool result without interrupting the child
+// or displacing the image into a user turn.
+func TestAntigravityModel_ReminderAndToolImageRideToolResultWithoutInterrupt(t *testing.T) {
+	got := make(chan *mcp.CallToolResult, 2)
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		r1, err := c.callTool("read", map[string]any{"file_path": "/tmp/shot.png"})
+		if err != nil {
+			c.failed("call 1: " + err.Error())
+			return
+		}
+		got <- r1
+
+		c.toolStep("mcp_ask_read", "ACTIVE", nil)
+		r2, err := c.callTool("read", map[string]any{"file_path": "main.go"})
+		if err != nil {
+			c.failed("call 2: " + err.Error())
+			return
+		}
+		got <- r2
+
+		c.text("complete")
+		c.result("complete")
+	})
+	m := newTestAgyModel(t)
+	user := userContent("check ui")
+	out1 := runAgyStep(t, m, agyRequest("s", readTool(), user), false)
+	if out1.err != nil || len(out1.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out1)
+	}
+	fc1 := out1.calls[0]
+	fr1 := agyCallResponse(fc1, map[string]any{"content": "Displaying /tmp/shot.png — a 1440×900 png image (shown below)."})
+	rem := userContent("<system_reminder>\nUpdate your task list.\n</system_reminder>")
+	img := &genai.Content{Role: "user", Parts: []*genai.Part{
+		{Text: "/tmp/shot.png (1440×900):"},
+		{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{9, 8, 7}}},
+	}}
+	out2 := runAgyStep(t, m, agyRequest("s", readTool(), user, agyModelCall(fc1), fr1, rem, img), false)
+	if out2.err != nil || len(out2.calls) != 1 {
+		t.Fatalf("step 2 = %+v", out2)
+	}
+	fc2 := out2.calls[0]
+	fr2 := agyCallResponse(fc2, map[string]any{"content": "package main"})
+	out3 := runAgyStep(t, m, agyRequest("s", readTool(), user, agyModelCall(fc1), fr1, agyModelCall(fc2), fr2, rem), false)
+	if out3.err != nil || out3.text != "complete" {
+		t.Fatalf("step 3 = %+v", out3)
+	}
+	if f.started() != 1 || f.child(0).wasInterrupted() {
+		t.Fatalf("child interrupted or restarted: started=%d interrupted=%v", f.started(), f.child(0).wasInterrupted())
+	}
+	res1, res2 := <-got, <-got
+	if len(res1.Content) != 2 || !strings.Contains(resultText(res1), "<system_reminder>") || !strings.Contains(resultText(res1), "/tmp/shot.png (1440×900):") {
+		t.Fatalf("result 1 = %+v", res1.Content)
+	}
+	if ic, ok := res1.Content[1].(*mcp.ImageContent); !ok || string(ic.Data) != string([]byte{9, 8, 7}) {
+		t.Fatalf("result 1 image = %+v", res1.Content[1])
+	}
+	if !strings.Contains(resultText(res2), "package main") || !strings.Contains(resultText(res2), "<system_reminder>") {
+		t.Fatalf("result 2 = %+v", res2.Content)
+	}
+	c := f.child(0)
+	c.nextUser(t)
+	select {
+	case u := <-c.users:
+		t.Fatalf("reminder or image arrived as a user message: %q", u)
+	default:
+	}
+}
+
+// TestAntigravityModel_UnansweredPendingCallRebuildsInsteadOfDeadlocking
+// proves continueLocked never returns nil into readStep while the child is
+// still blocked on an unanswered tool call.
+func TestAntigravityModel_UnansweredPendingCallRebuildsInsteadOfDeadlocking(t *testing.T) {
+	var attempts int
+	f := useFakeAgy(t, func(c *fakeAgyChild, text string) {
+		attempts++
+		if attempts == 1 {
+			c.toolStep("mcp_ask_read", "ACTIVE", nil)
+			_, _ = c.callTool("read", map[string]any{"file_path": "a.go"})
+			return
+		}
+		c.text("rebuilt")
+		c.result("rebuilt")
+	})
+	m := newTestAgyModel(t)
+	user := userContent("go")
+	out1 := runAgyStep(t, m, agyRequest("s", readTool(), user), false)
+	if out1.err != nil || len(out1.calls) != 1 {
+		t.Fatalf("step 1 = %+v", out1)
+	}
+	// Omit the FunctionResponse for the pending call so nothing answers it.
+	out2 := runAgyStep(t, m, agyRequest("s", readTool(), user, agyModelCall(out1.calls[0])), false)
+	if out2.err != nil || out2.text != "rebuilt" {
+		t.Fatalf("step 2 = %+v", out2)
+	}
+	if f.started() != 2 {
+		t.Fatalf("started %d children, want rebuild on unanswered pending call", f.started())
+	}
+}
